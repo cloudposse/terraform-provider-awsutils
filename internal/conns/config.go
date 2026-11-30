@@ -3,12 +3,12 @@ package conns
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
+	basediag "github.com/hashicorp/aws-sdk-go-base/v2/diag"
 	"github.com/hashicorp/aws-sdk-go-base/v2/endpoints"
 	"github.com/hashicorp/aws-sdk-go-base/v2/logging"
 	basevalidation "github.com/hashicorp/aws-sdk-go-base/v2/validation"
@@ -71,6 +71,17 @@ type Config struct {
 	UseFIPSEndpoint                bool
 }
 
+// appendDiags adds the diagnostics of aws-sdk-go-base, keeping warnings as warnings.
+func appendDiags(diags *diag.Diagnostics, awsDiags basediag.Diagnostics, prefix string) {
+	for _, d := range awsDiags {
+		if d.Severity() == basediag.SeverityWarning {
+			diags.AddWarning(prefix+d.Summary(), d.Detail())
+		} else {
+			diags.AddError(prefix+d.Summary(), d.Detail())
+		}
+	}
+}
+
 // Client resolves the credentials and Region of the configuration and returns the client that resources use.
 func (c *Config) Client(ctx context.Context) (*AWSClient, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -121,9 +132,7 @@ func (c *Config) Client(ctx context.Context) (*AWSClient, diag.Diagnostics) {
 
 	tflog.Debug(ctx, "Configuring Terraform AWS Utils Provider")
 	ctx, cfg, awsDiags := awsbase.GetAwsConfig(ctx, &awsbaseConfig)
-	for _, d := range awsDiags {
-		diags.Append(diag.NewErrorDiagnostic(d.Summary(), d.Detail()))
-	}
+	appendDiags(&diags, awsDiags, "")
 	if diags.HasError() {
 		return nil, diags
 	}
@@ -139,9 +148,7 @@ func (c *Config) Client(ctx context.Context) (*AWSClient, diag.Diagnostics) {
 
 	tflog.Debug(ctx, "Retrieving AWS account details")
 	accountID, partitionID, awsDiags := awsbase.GetAwsAccountIDAndPartition(ctx, cfg, &awsbaseConfig)
-	for _, d := range awsDiags {
-		diags.Append(diag.NewErrorDiagnostic(fmt.Sprintf("Retrieving AWS account details: %s", d.Summary()), d.Detail()))
-	}
+	appendDiags(&diags, awsDiags, "Retrieving AWS account details: ")
 	if diags.HasError() {
 		return nil, diags
 	}

@@ -58,4 +58,5 @@ commands:
 - name: tfplugindocs
   description: Generate docs
   steps:
+    - "rm -rf docs"
     - "go generate ./..."

@@ -508,3 +508,116 @@ resource "awsutils_expiring_iam_access_key" "inactive" {
 		},
 	})
 }
+
+// A warning of the AWS configuration, here about a proxy for HTTP only, does not fail the provider.
+func TestProvider_httpProxyWarning(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+	t.Setenv("NO_PROXY", "127.0.0.1")
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(aws, `  http_proxy = "http://127.0.0.1:1"`) + `data "awsutils_caller_identity" "test" {}`,
+				Check:  resource.TestCheckResourceAttr("data.awsutils_caller_identity.test", "account_id", acctest.ProviderAccount),
+			},
+		},
+	})
+}
+
+// Without an endpoints block the endpoint environment variables of the AWS SDK apply to every API client.
+func TestProvider_endpointFromEnvironment(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+	aws.AddDefaultVPC(acctest.ProviderAccount, providerRegion)
+	t.Setenv("AWS_ENDPOINT_URL", aws.URL)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+provider "awsutils" {
+  region                  = %q
+  access_key              = %q
+  secret_key              = "secret"
+  skip_metadata_api_check = true
+  max_retries             = 1
+}
+
+resource "awsutils_default_vpc_deletion" "test" {}
+`, providerRegion, acctest.ProviderAccessKey),
+				Check: func(*terraform.State) error {
+					if aws.HasDefaultVPC(acctest.ProviderAccount, providerRegion) {
+						return fmt.Errorf("the request did not go to the endpoint of AWS_ENDPOINT_URL")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A block whose accounts are not known yet must not be read as the block for every account.
+func TestScope_unknownAccountIDs(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+resource "terraform_data" "accounts" {
+  input = ["333333333333"]
+}
+` + providerConfig(aws, `
+  assume_role_in_account {
+    account_ids = terraform_data.accounts.output
+    role_name   = "legacy-admin"
+  }
+`) + `
+data "awsutils_caller_identity" "test" {
+  account = "222222222222"
+}`,
+				ExpectError: regexp.MustCompile(`Unknown assume_role_in_account configuration`),
+			},
+		},
+	})
+
+	if calls := aws.Calls("AssumeRole"); len(calls) != 0 {
+		t.Errorf("a role was assumed: %v", calls)
+	}
+}
+
+// A Region that is only known during apply plans a replacement of a resource that exists, and applies.
+func TestScope_unknownRegion(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+
+	config := func(region string) string {
+		return providerConfig(aws, "") + fmt.Sprintf(`
+resource "terraform_data" "region" {
+  input = %q
+}
+
+resource "awsutils_default_vpc_deletion" "test" {
+  region = terraform_data.region.output
+}`, region)
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config(otherRegion),
+				Check:  resource.TestCheckResourceAttr("awsutils_default_vpc_deletion.test", "region", otherRegion),
+			},
+			{
+				Config: config("us-west-2"),
+				Check:  resource.TestCheckResourceAttr("awsutils_default_vpc_deletion.test", "region", "us-west-2"),
+			},
+		},
+	})
+}

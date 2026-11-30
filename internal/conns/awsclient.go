@@ -84,19 +84,19 @@ func client[T any](_ context.Context, c *AWSClient, service string, scope Scope,
 	return v, nil
 }
 
-// endpoint returns the custom endpoint configured for a service, if any.
-func (c *AWSClient) endpoint(service string) *string {
+// setEndpoint applies the custom endpoint configured for a service, if any.
+// Without one it leaves what the SDK resolved, from AWS_ENDPOINT_URL_<SERVICE> for example.
+func (c *AWSClient) setEndpoint(baseEndpoint **string, service string) {
 	if v := c.endpoints[service]; v != "" {
-		return aws.String(v)
+		*baseEndpoint = aws.String(v)
 	}
-	return nil
 }
 
 // EC2Client returns the Amazon EC2 client of a scope.
 func (c *AWSClient) EC2Client(ctx context.Context, scope Scope) (*ec2.Client, error) {
 	return client(ctx, c, EC2, scope, func(cfg aws.Config) *ec2.Client {
 		return ec2.NewFromConfig(cfg, func(o *ec2.Options) {
-			o.BaseEndpoint = c.endpoint(EC2)
+			c.setEndpoint(&o.BaseEndpoint, EC2)
 		})
 	})
 }
@@ -105,7 +105,7 @@ func (c *AWSClient) EC2Client(ctx context.Context, scope Scope) (*ec2.Client, er
 func (c *AWSClient) GuardDutyClient(ctx context.Context, scope Scope) (*guardduty.Client, error) {
 	return client(ctx, c, GuardDuty, scope, func(cfg aws.Config) *guardduty.Client {
 		return guardduty.NewFromConfig(cfg, func(o *guardduty.Options) {
-			o.BaseEndpoint = c.endpoint(GuardDuty)
+			c.setEndpoint(&o.BaseEndpoint, GuardDuty)
 		})
 	})
 }
@@ -114,7 +114,7 @@ func (c *AWSClient) GuardDutyClient(ctx context.Context, scope Scope) (*guarddut
 func (c *AWSClient) IAMClient(ctx context.Context, scope Scope) (*iam.Client, error) {
 	return client(ctx, c, IAM, scope, func(cfg aws.Config) *iam.Client {
 		return iam.NewFromConfig(cfg, func(o *iam.Options) {
-			o.BaseEndpoint = c.endpoint(IAM)
+			c.setEndpoint(&o.BaseEndpoint, IAM)
 		})
 	})
 }
@@ -123,7 +123,7 @@ func (c *AWSClient) IAMClient(ctx context.Context, scope Scope) (*iam.Client, er
 func (c *AWSClient) Macie2Client(ctx context.Context, scope Scope) (*macie2.Client, error) {
 	return client(ctx, c, Macie2, scope, func(cfg aws.Config) *macie2.Client {
 		return macie2.NewFromConfig(cfg, func(o *macie2.Options) {
-			o.BaseEndpoint = c.endpoint(Macie2)
+			c.setEndpoint(&o.BaseEndpoint, Macie2)
 		})
 	})
 }
@@ -132,7 +132,7 @@ func (c *AWSClient) Macie2Client(ctx context.Context, scope Scope) (*macie2.Clie
 func (c *AWSClient) SecurityHubClient(ctx context.Context, scope Scope) (*securityhub.Client, error) {
 	return client(ctx, c, SecurityHub, scope, func(cfg aws.Config) *securityhub.Client {
 		return securityhub.NewFromConfig(cfg, func(o *securityhub.Options) {
-			o.BaseEndpoint = c.endpoint(SecurityHub)
+			c.setEndpoint(&o.BaseEndpoint, SecurityHub)
 		})
 	})
 }
@@ -145,7 +145,7 @@ func (c *AWSClient) STSClient(ctx context.Context, scope Scope) (*sts.Client, er
 
 func (c *AWSClient) newSTSClient(cfg aws.Config) *sts.Client {
 	return sts.NewFromConfig(cfg, func(o *sts.Options) {
-		o.BaseEndpoint = c.endpoint(STS)
+		c.setEndpoint(&o.BaseEndpoint, STS)
 		if c.stsRegion != "" && cfg.Region == c.region {
 			o.Region = c.stsRegion
 		}

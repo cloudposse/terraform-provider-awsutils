@@ -177,6 +177,11 @@ func (m *MockAWS) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<DescribeSubnetsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>1</requestId><subnetSet/></DescribeSubnetsResponse>`)
 
 	case "DeleteVpc":
+		if m.defaultVPCs[call.Account+"/"+call.Region] != r.Form.Get("VpcId") {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `<Response><Errors><Error><Code>InvalidVpcID.NotFound</Code><Message>the VPC does not exist</Message></Error></Errors><RequestID>1</RequestID></Response>`)
+			return
+		}
 		delete(m.defaultVPCs, call.Account+"/"+call.Region)
 		fmt.Fprint(w, `<DeleteVpcResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>1</requestId><return>true</return></DeleteVpcResponse>`)
 
@@ -209,7 +214,7 @@ func (m *MockAWS) serve(w http.ResponseWriter, r *http.Request) {
 	case "UpdateAccessKey":
 		id := r.Form.Get("AccessKeyId")
 		key, ok := m.accessKeys[call.Account][id]
-		if !ok {
+		if !ok || key.user != r.Form.Get("UserName") {
 			writeError(w, "NoSuchEntity", "the access key does not exist")
 			return
 		}
@@ -218,6 +223,10 @@ func (m *MockAWS) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<UpdateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></UpdateAccessKeyResponse>`)
 
 	case "DeleteAccessKey":
+		if key, ok := m.accessKeys[call.Account][r.Form.Get("AccessKeyId")]; !ok || key.user != r.Form.Get("UserName") {
+			writeError(w, "NoSuchEntity", "the access key does not exist")
+			return
+		}
 		delete(m.accessKeys[call.Account], r.Form.Get("AccessKeyId"))
 		fmt.Fprint(w, `<DeleteAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></DeleteAccessKeyResponse>`)
 

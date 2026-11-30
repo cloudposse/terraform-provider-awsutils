@@ -66,6 +66,13 @@ func DataSourceWithScope(attributes map[string]dsschema.Attribute) map[string]ds
 // Client returns the API client for the scope in a model, and false after adding an error if there is none.
 // It writes the scope back to the model, so that the state records the Region and account the resource is in.
 func Client[T any](ctx context.Context, meta *conns.AWSClient, model *ScopeModel, diags *diag.Diagnostics, newClient func(context.Context, conns.Scope) (T, error)) (T, bool) {
+	// An unknown value reads as empty, which stands for the provider's own Region and account. Never guess.
+	if model.Region.IsUnknown() || model.Account.IsUnknown() {
+		var zero T
+		diags.AddError("Unknown region or account", "The region or account of the resource is not known. This is a bug in the provider.")
+		return zero, false
+	}
+
 	scope := meta.Scope(model.Region.ValueString(), model.Account.ValueString())
 
 	conn, err := newClient(ctx, scope)
@@ -102,11 +109,6 @@ func (r *ResourceWithConfigure) ModifyPlan(ctx context.Context, request resource
 		return
 	}
 
-	// A value that is not known yet is planned once it is: during apply.
-	if config.Region.IsUnknown() || config.Account.IsUnknown() {
-		return
-	}
-
 	// A state written before these arguments existed has neither: the resource is where the provider is.
 	current := r.meta.Scope(state.Region.ValueString(), state.Account.ValueString())
 	planned := r.meta.Scope(config.Region.ValueString(), config.Account.ValueString())
@@ -120,19 +122,34 @@ func (r *ResourceWithConfigure) ModifyPlan(ctx context.Context, request resource
 		return
 	}
 
-	if err := r.meta.ValidateScope(planned); err != nil {
+	// A value that is not known yet is validated once it is: during apply.
+	// For a resource that exists it may turn out to be a change, so the plan has to be a replacement.
+	validate := conns.Scope{}
+	if config.Region.IsUnknown() {
+		if exists {
+			response.RequiresReplace = append(response.RequiresReplace, path.Root("region"))
+		}
+	} else {
+		validate.Region = planned.Region
+		response.Diagnostics.Append(response.Plan.SetAttribute(ctx, path.Root("region"), planned.Region)...)
+		if exists && planned.Region != current.Region {
+			response.RequiresReplace = append(response.RequiresReplace, path.Root("region"))
+		}
+	}
+	if config.Account.IsUnknown() {
+		if exists {
+			response.RequiresReplace = append(response.RequiresReplace, path.Root("account"))
+		}
+	} else {
+		validate.Account = planned.Account
+		response.Diagnostics.Append(response.Plan.SetAttribute(ctx, path.Root("account"), planned.Account)...)
+		if exists && planned.Account != current.Account {
+			response.RequiresReplace = append(response.RequiresReplace, path.Root("account"))
+		}
+	}
+
+	if err := r.meta.ValidateScope(validate); err != nil {
 		response.Diagnostics.AddError("Invalid region or account", err.Error())
-		return
-	}
-
-	response.Diagnostics.Append(response.Plan.SetAttribute(ctx, path.Root("region"), planned.Region)...)
-	response.Diagnostics.Append(response.Plan.SetAttribute(ctx, path.Root("account"), planned.Account)...)
-
-	if exists && planned.Region != current.Region {
-		response.RequiresReplace = append(response.RequiresReplace, path.Root("region"))
-	}
-	if exists && planned.Account != current.Account {
-		response.RequiresReplace = append(response.RequiresReplace, path.Root("account"))
 	}
 }
 

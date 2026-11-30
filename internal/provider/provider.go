@@ -3,6 +3,8 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"time"
@@ -416,6 +418,9 @@ func policyAttribute() schema.StringAttribute {
 	return schema.StringAttribute{
 		Optional:    true,
 		Description: "IAM Policy JSON describing further restricting permissions for the IAM Role being assumed.",
+		Validators: []validator.String{
+			framework.ValidJSON(),
+		},
 	}
 }
 
@@ -468,38 +473,38 @@ func endpointsAttributes() map[string]schema.Attribute {
 }
 
 type providerModel struct {
-	AccessKey                      types.String                     `tfsdk:"access_key"`
-	AllowedAccountIDs              types.Set                        `tfsdk:"allowed_account_ids"`
-	AssumeRole                     []assumeRoleModel                `tfsdk:"assume_role"`
-	AssumeRoleInAccount            []assumeRoleInAccountModel       `tfsdk:"assume_role_in_account"`
-	AssumeRoleWithWebIdentity      []assumeRoleWithWebIdentityModel `tfsdk:"assume_role_with_web_identity"`
-	CustomCABundle                 types.String                     `tfsdk:"custom_ca_bundle"`
-	DefaultTags                    types.List                       `tfsdk:"default_tags"`
-	EC2MetadataServiceEndpoint     types.String                     `tfsdk:"ec2_metadata_service_endpoint"`
-	EC2MetadataServiceEndpointMode types.String                     `tfsdk:"ec2_metadata_service_endpoint_mode"`
-	Endpoints                      []types.Object                   `tfsdk:"endpoints"`
-	ForbiddenAccountIDs            types.Set                        `tfsdk:"forbidden_account_ids"`
-	HTTPProxy                      types.String                     `tfsdk:"http_proxy"`
-	IgnoreTags                     types.List                       `tfsdk:"ignore_tags"`
-	Insecure                       types.Bool                       `tfsdk:"insecure"`
-	MaxRetries                     types.Int64                      `tfsdk:"max_retries"`
-	Profile                        types.String                     `tfsdk:"profile"`
-	Region                         types.String                     `tfsdk:"region"`
-	S3ForcePathStyle               types.Bool                       `tfsdk:"s3_force_path_style"`
-	S3UsePathStyle                 types.Bool                       `tfsdk:"s3_use_path_style"`
-	SecretKey                      types.String                     `tfsdk:"secret_key"`
-	SharedConfigFiles              types.List                       `tfsdk:"shared_config_files"`
-	SharedCredentialsFile          types.String                     `tfsdk:"shared_credentials_file"`
-	SharedCredentialsFiles         types.List                       `tfsdk:"shared_credentials_files"`
-	SkipCredentialsValidation      types.Bool                       `tfsdk:"skip_credentials_validation"`
-	SkipGetEC2Platforms            types.Bool                       `tfsdk:"skip_get_ec2_platforms"`
-	SkipMetadataAPICheck           types.String                     `tfsdk:"skip_metadata_api_check"`
-	SkipRegionValidation           types.Bool                       `tfsdk:"skip_region_validation"`
-	SkipRequestingAccountID        types.Bool                       `tfsdk:"skip_requesting_account_id"`
-	STSRegion                      types.String                     `tfsdk:"sts_region"`
-	Token                          types.String                     `tfsdk:"token"`
-	UseDualStackEndpoint           types.Bool                       `tfsdk:"use_dualstack_endpoint"`
-	UseFIPSEndpoint                types.Bool                       `tfsdk:"use_fips_endpoint"`
+	AccessKey                      types.String `tfsdk:"access_key"`
+	AllowedAccountIDs              types.Set    `tfsdk:"allowed_account_ids"`
+	AssumeRole                     types.List   `tfsdk:"assume_role"`
+	AssumeRoleInAccount            types.List   `tfsdk:"assume_role_in_account"`
+	AssumeRoleWithWebIdentity      types.List   `tfsdk:"assume_role_with_web_identity"`
+	CustomCABundle                 types.String `tfsdk:"custom_ca_bundle"`
+	DefaultTags                    types.List   `tfsdk:"default_tags"`
+	EC2MetadataServiceEndpoint     types.String `tfsdk:"ec2_metadata_service_endpoint"`
+	EC2MetadataServiceEndpointMode types.String `tfsdk:"ec2_metadata_service_endpoint_mode"`
+	Endpoints                      types.Set    `tfsdk:"endpoints"`
+	ForbiddenAccountIDs            types.Set    `tfsdk:"forbidden_account_ids"`
+	HTTPProxy                      types.String `tfsdk:"http_proxy"`
+	IgnoreTags                     types.List   `tfsdk:"ignore_tags"`
+	Insecure                       types.Bool   `tfsdk:"insecure"`
+	MaxRetries                     types.Int64  `tfsdk:"max_retries"`
+	Profile                        types.String `tfsdk:"profile"`
+	Region                         types.String `tfsdk:"region"`
+	S3ForcePathStyle               types.Bool   `tfsdk:"s3_force_path_style"`
+	S3UsePathStyle                 types.Bool   `tfsdk:"s3_use_path_style"`
+	SecretKey                      types.String `tfsdk:"secret_key"`
+	SharedConfigFiles              types.List   `tfsdk:"shared_config_files"`
+	SharedCredentialsFile          types.String `tfsdk:"shared_credentials_file"`
+	SharedCredentialsFiles         types.List   `tfsdk:"shared_credentials_files"`
+	SkipCredentialsValidation      types.Bool   `tfsdk:"skip_credentials_validation"`
+	SkipGetEC2Platforms            types.Bool   `tfsdk:"skip_get_ec2_platforms"`
+	SkipMetadataAPICheck           types.String `tfsdk:"skip_metadata_api_check"`
+	SkipRegionValidation           types.Bool   `tfsdk:"skip_region_validation"`
+	SkipRequestingAccountID        types.Bool   `tfsdk:"skip_requesting_account_id"`
+	STSRegion                      types.String `tfsdk:"sts_region"`
+	Token                          types.String `tfsdk:"token"`
+	UseDualStackEndpoint           types.Bool   `tfsdk:"use_dualstack_endpoint"`
+	UseFIPSEndpoint                types.Bool   `tfsdk:"use_fips_endpoint"`
 }
 
 type assumeRoleModel struct {
@@ -568,7 +573,7 @@ func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnost
 		CustomCABundle:                 data.CustomCABundle.ValueString(),
 		EC2MetadataServiceEndpoint:     data.EC2MetadataServiceEndpoint.ValueString(),
 		EC2MetadataServiceEndpointMode: data.EC2MetadataServiceEndpointMode.ValueString(),
-		Endpoints:                      expandEndpoints(data.Endpoints),
+		Endpoints:                      expandEndpoints(ctx, data.Endpoints, diags),
 		ForbiddenAccountIDs:            framework.ExpandStringSet(ctx, data.ForbiddenAccountIDs, diags),
 		Insecure:                       data.Insecure.ValueBool(),
 		MaxRetries:                     conns.DefaultMaxRetries,
@@ -586,8 +591,9 @@ func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnost
 		UseFIPSEndpoint:                data.UseFIPSEndpoint.ValueBool(),
 	}
 
-	if !data.MaxRetries.IsNull() && !data.MaxRetries.IsUnknown() {
-		config.MaxRetries = int(data.MaxRetries.ValueInt64())
+	// Zero keeps the default, as it always did.
+	if v := data.MaxRetries.ValueInt64(); v != 0 {
+		config.MaxRetries = int(v)
 	}
 
 	// aws-sdk-go-base tells "no proxy configured" from "proxy set to the empty string" by a nil pointer.
@@ -607,18 +613,29 @@ func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnost
 		}
 	}
 
-	for i := range data.AssumeRole {
-		if assumeRole := expandAssumeRole(ctx, &data.AssumeRole[i], diags); assumeRole.RoleARN != "" {
+	assumeRoles := expandBlocks[assumeRoleModel](ctx, data.AssumeRole, diags)
+	for i := range assumeRoles {
+		if assumeRole := expandAssumeRole(ctx, &assumeRoles[i], diags); assumeRole.RoleARN != "" {
 			config.AssumeRole = append(config.AssumeRole, assumeRole)
 		}
 	}
 
-	for i := range data.AssumeRoleInAccount {
-		config.AccountRoles = append(config.AccountRoles, expandAssumeRoleInAccount(ctx, &data.AssumeRoleInAccount[i], diags))
+	accountRoles := expandBlocks[assumeRoleInAccountModel](ctx, data.AssumeRoleInAccount, diags)
+	for i := range accountRoles {
+		// An unknown value must not be read as an omitted one: without account_ids a block applies to every account.
+		if accountRoles[i].AccountIDs.IsUnknown() || accountRoles[i].RoleName.IsUnknown() {
+			diags.AddAttributeError(
+				path.Root("assume_role_in_account").AtListIndex(i),
+				"Unknown assume_role_in_account configuration",
+				"account_ids and role_name must be known when the provider is configured. They cannot depend on a value that is only known after apply.",
+			)
+			continue
+		}
+		config.AccountRoles = append(config.AccountRoles, expandAssumeRoleInAccount(ctx, &accountRoles[i], diags))
 	}
 
-	if len(data.AssumeRoleWithWebIdentity) > 0 {
-		config.AssumeRoleWithWebIdentity = expandAssumeRoleWithWebIdentity(ctx, &data.AssumeRoleWithWebIdentity[0], diags)
+	if webIdentity := expandBlocks[assumeRoleWithWebIdentityModel](ctx, data.AssumeRoleWithWebIdentity, diags); len(webIdentity) > 0 {
+		config.AssumeRoleWithWebIdentity = expandAssumeRoleWithWebIdentity(ctx, &webIdentity[0], diags)
 	}
 
 	return config
@@ -685,13 +702,68 @@ func expandAssumeRoleWithWebIdentity(ctx context.Context, data *assumeRoleWithWe
 	return assumeRole
 }
 
+// expandBlocks returns the blocks of a list. A list that is not known yet, from a dynamic block for example, has none.
+func expandBlocks[T any](ctx context.Context, list types.List, diags *diag.Diagnostics) []T {
+	if list.IsNull() || list.IsUnknown() {
+		return nil
+	}
+
+	var blocks []T
+	diags.Append(list.ElementsAs(ctx, &blocks, false)...)
+
+	return blocks
+}
+
+// legacyEndpointEnvVars are the endpoint environment variables that predate AWS_ENDPOINT_URL_<SERVICE>,
+// in order of precedence.
+var legacyEndpointEnvVars = map[string][]string{
+	conns.EC2: {"TF_AWS_EC2_ENDPOINT", "AWS_EC2_ENDPOINT"},
+	conns.IAM: {"TF_AWS_IAM_ENDPOINT", "AWS_IAM_ENDPOINT"},
+	conns.STS: {"TF_AWS_STS_ENDPOINT", "AWS_STS_ENDPOINT"},
+}
+
 // expandEndpoints merges the `endpoints` blocks. The first block that sets a service wins.
-// Environment variables such as AWS_ENDPOINT_URL_EC2 are handled by the AWS SDK.
-func expandEndpoints(blocks []types.Object) map[string]string {
+// A service without one takes its legacy environment variable, if set.
+// AWS_ENDPOINT_URL and AWS_ENDPOINT_URL_<SERVICE> are handled by the AWS SDK.
+func expandEndpoints(ctx context.Context, set types.Set, diags *diag.Diagnostics) map[string]string {
 	endpoints := make(map[string]string)
+
+	// Without the endpoints, requests would go to the default ones: never guess.
+	if set.IsUnknown() {
+		diags.AddAttributeError(
+			path.Root("endpoints"),
+			"Unknown endpoints configuration",
+			"The endpoints blocks must be known when the provider is configured. They cannot depend on a value that is only known after apply.",
+		)
+		return endpoints
+	}
+
+	var blocks []types.Object
+	if !set.IsNull() {
+		diags.Append(set.ElementsAs(ctx, &blocks, false)...)
+	}
+
+	defer func() {
+		for service, names := range legacyEndpointEnvVars {
+			for _, name := range names {
+				if v := os.Getenv(name); v != "" && endpoints[service] == "" {
+					endpoints[service] = v
+				}
+			}
+		}
+	}()
+
 	for _, block := range blocks {
 		for service, value := range block.Attributes() {
 			v, ok := value.(types.String)
+			if ok && v.IsUnknown() {
+				diags.AddAttributeError(
+					path.Root("endpoints"),
+					"Unknown endpoints configuration",
+					fmt.Sprintf("The %s endpoint must be known when the provider is configured.", service),
+				)
+				continue
+			}
 			if !ok || v.ValueString() == "" {
 				continue
 			}

@@ -83,7 +83,10 @@ For the resource in account `222222222222` the provider assumes `arn:aws:iam::22
 - If no `assume_role_in_account` block applies to the account, or the role cannot be assumed, the operation fails.
   The provider never falls back to its own credentials.
 - `account` needs the account ID of the provider's own credentials, so it cannot be combined with
-  `skip_requesting_account_id`.
+  `skip_requesting_account_id`. Do not turn that option on later either: the state records the account of every
+  resource, and the provider can then no longer tell that it is its own.
+- `account_ids` and `role_name` of an `assume_role_in_account` block must be known when the provider is configured.
+  They cannot depend on a value that is only known after apply.
 
 ## State
 
@@ -117,4 +120,5 @@ Without them the resource is imported from the provider's Region and account.
 ## Limitations
 
 - While a `region` or `account` value is not known during planning, for example when it comes from a resource that
-  is not created yet, it is validated only during apply.
+  is not created yet, it is validated only during apply. For a resource that already exists, the plan is then a
+  replacement, because the value may turn out to be a change.

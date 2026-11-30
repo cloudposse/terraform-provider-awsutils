@@ -4,11 +4,13 @@ If you wish to work on the provider, you'll first need [Go](http://www.golang.or
 
 To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
 
-To generate or update documentation, run `go generate`.
+To generate or update documentation, run `go generate ./...`.
 
-In order to run the full suite of Acceptance tests, run `atmos testacc`.
+To run the tests, run `go test ./...`. They need the `terraform` CLI on the `PATH`.
 
-_Note:_ Acceptance tests create real resources, and often cost money to run.
+The tests run the provider against a fake of the AWS APIs, so they need no AWS account and create no real resources.
+With `TF_ACC=1` they also download the last release of the provider that was built on Terraform Plugin SDK v2, and
+check that state written by it plans without changes:
 
 ```sh
 $ atmos testacc

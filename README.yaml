@@ -114,6 +114,8 @@ usage: |-
   - The `aws_arn` data source is `awsutils_arn`.
   - The `endpoints` block accepts only the services the provider uses: `ec2`, `guardduty`, `iam`, `macie2`,
     `securityhub` and `sts`.
+  - The deprecated `AWS_EC2_ENDPOINT`, `AWS_IAM_ENDPOINT` and `AWS_STS_ENDPOINT` environment variables still work, as do
+    their `TF_AWS_` forms. Prefer `AWS_ENDPOINT_URL_<SERVICE>`, which the AWS SDK reads.
   - `forbidden_account_ids` is enforced. Earlier versions accepted it and never rejected an account.
   - `default_tags`, `ignore_tags`, `s3_use_path_style`, `s3_force_path_style` and `skip_get_ec2_platforms` never had
     an effect on the resources of this provider. They are deprecated.

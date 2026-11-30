@@ -2,6 +2,8 @@ package framework
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -75,6 +77,19 @@ func ValidNullableBool() validator.String {
 			}
 			if _, err := strconv.ParseBool(s); err != nil {
 				return fmt.Errorf("%q is not a boolean", s)
+			}
+			return nil
+		},
+	}
+}
+
+// ValidJSON validates that a string is JSON.
+func ValidJSON() validator.String {
+	return stringValidator{
+		description: "value must be valid JSON",
+		validate: func(s string) error {
+			if !json.Valid([]byte(s)) {
+				return errors.New("value is not valid JSON")
 			}
 			return nil
 		},

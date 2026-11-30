@@ -163,12 +163,18 @@ func (r *expiringAccessKeyResource) Create(ctx context.Context, request resource
 		return
 	}
 
-	// Resolve the PGP key first: once the access key exists, a failure leaves a key to clean up.
+	// Resolve and try the PGP key first: once the access key exists, a failure leaves a key to clean up.
 	var encryptionKey string
 	if v := data.PGPKey.ValueString(); v != "" {
 		var err error
-		if encryptionKey, err = RetrieveGPGKey(v); err != nil {
-			response.Diagnostics.AddError("Retrieving PGP key", err.Error())
+		if encryptionKey, err = RetrieveGPGKey(v); err == nil && encryptionKey == "" {
+			err = fmt.Errorf("no public key found for %s", v)
+		}
+		if err == nil {
+			_, _, err = EncryptValue(encryptionKey, "test", "test value")
+		}
+		if err != nil {
+			response.Diagnostics.AddAttributeError(path.Root("pgp_key"), "Invalid PGP key", err.Error())
 			return
 		}
 	}

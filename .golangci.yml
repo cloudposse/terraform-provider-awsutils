@@ -58,6 +58,7 @@ linters:
       # The fake AWS API is only used by tests.
       - path: internal/acctest/
         linters:
+          - cyclop
           - funlen
           - gocognit
           - gosec

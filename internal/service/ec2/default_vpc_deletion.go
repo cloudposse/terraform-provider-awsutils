@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/hashicorp/aws-sdk-go-base/v2/tfawserr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -96,7 +97,8 @@ func (r *defaultVPCDeletionResource) Create(ctx context.Context, request resourc
 		response.Diagnostics.AddError("Deleting default EC2 VPC", err.Error())
 		return
 	}
-	if _, err := conn.DeleteVpc(ctx, &ec2.DeleteVpcInput{VpcId: aws.String(vpcID)}); err != nil {
+	// Deleted in the meantime, by another resource for the same Region for example: the goal is reached.
+	if _, err := conn.DeleteVpc(ctx, &ec2.DeleteVpcInput{VpcId: aws.String(vpcID)}); err != nil && !tfawserr.ErrCodeEquals(err, "InvalidVpcID.NotFound") {
 		response.Diagnostics.AddError("Deleting default EC2 VPC", fmt.Sprintf("deleting EC2 VPC (%s): %s", vpcID, err))
 		return
 	}

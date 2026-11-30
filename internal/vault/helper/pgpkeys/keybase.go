@@ -8,7 +8,7 @@ import (
 
 	"github.com/cloudposse/terraform-provider-awsutils/internal/vault/sdk/helper/jsonutil"
 	cleanhttp "github.com/hashicorp/go-cleanhttp"
-	"github.com/keybase/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp"
 )
 
 const (

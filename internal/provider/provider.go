@@ -1,703 +1,624 @@
+// Package provider implements the awsutils Terraform provider.
 package provider
 
 import (
 	"context"
-	"fmt"
-	"log"
-	"os"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
+	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
 	"github.com/cloudposse/terraform-provider-awsutils/internal/conns"
-	"github.com/cloudposse/terraform-provider-awsutils/internal/experimental/nullable"
+	"github.com/cloudposse/terraform-provider-awsutils/internal/framework"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/ec2"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/guardduty"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/iam"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/macie2"
+	"github.com/cloudposse/terraform-provider-awsutils/internal/service/meta"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/securityhub"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/service/sts"
-	tftags "github.com/cloudposse/terraform-provider-awsutils/internal/tags"
-	"github.com/cloudposse/terraform-provider-awsutils/internal/verify"
-	"github.com/cloudposse/terraform-provider-awsutils/names"
-	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
-// New returns a new, initialized Terraform Plugin SDK v2-style provider instance.
-// The provider instance is fully configured once the `ConfigureContextFunc` has been called.
-func New(_ context.Context) (*schema.Provider, error) {
-	// The actual provider
-	provider := &schema.Provider{
-		// This schema must match exactly the Terraform Protocol v6 (Terraform Plugin Framework) provider's schema.
-		// Notably the attributes can have no Default values.
-		Schema: map[string]*schema.Schema{
-			"access_key": {
-				Type:     schema.TypeString,
+const (
+	minAssumeRoleDuration = 15 * time.Minute
+	maxAssumeRoleDuration = 12 * time.Hour
+)
+
+var _ provider.Provider = (*awsutilsProvider)(nil)
+
+type awsutilsProvider struct {
+	version string
+}
+
+// New returns the provider.
+func New(version string) func() provider.Provider {
+	return func() provider.Provider {
+		return &awsutilsProvider{version: version}
+	}
+}
+
+func (p *awsutilsProvider) Metadata(_ context.Context, _ provider.MetadataRequest, response *provider.MetadataResponse) {
+	response.TypeName = "awsutils"
+	response.Version = p.version
+}
+
+func (p *awsutilsProvider) Resources(context.Context) []func() resource.Resource {
+	return []func() resource.Resource{
+		ec2.NewDefaultVPCDeletionResource,
+		guardduty.NewOrganizationSettingsResource,
+		iam.NewExpiringAccessKeyResource,
+		macie2.NewOrganizationSettingsResource,
+		securityhub.NewControlDisablementResource,
+		securityhub.NewOrganizationSettingsResource,
+	}
+}
+
+func (p *awsutilsProvider) DataSources(context.Context) []func() datasource.DataSource {
+	return []func() datasource.DataSource{
+		ec2.NewClientVPNExportClientConfigDataSource,
+		meta.NewARNDataSource,
+		sts.NewCallerIdentityDataSource,
+	}
+}
+
+func (p *awsutilsProvider) Schema(_ context.Context, _ provider.SchemaRequest, response *provider.SchemaResponse) {
+	response.Schema = schema.Schema{
+		Attributes: map[string]schema.Attribute{
+			"access_key": schema.StringAttribute{
 				Optional: true,
-				Description: "The access key for API operations. You can retrieve this\n" +
+				Description: "The access key for API operations. You can retrieve this " +
 					"from the 'Security & Credentials' section of the AWS console.",
 			},
-			"allowed_account_ids": {
-				Type:          schema.TypeSet,
-				Elem:          &schema.Schema{Type: schema.TypeString},
-				Optional:      true,
-				ConflictsWith: []string{"forbidden_account_ids"},
-				Set:           schema.HashString,
+			"allowed_account_ids": schema.SetAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Description: "List of allowed AWS account IDs to prevent you from mistakenly using an incorrect one. " +
+					"Conflicts with `forbidden_account_ids`.",
+				Validators: []validator.Set{
+					setvalidator.ConflictsWith(path.MatchRoot("forbidden_account_ids")),
+				},
 			},
-			"assume_role":                   assumeRoleSchema(),
-			"assume_role_with_web_identity": assumeRoleWithWebIdentitySchema(),
-			"custom_ca_bundle": {
-				Type:     schema.TypeString,
+			"custom_ca_bundle": schema.StringAttribute{
 				Optional: true,
 				Description: "File containing custom root and intermediate certificates. " +
 					"Can also be configured using the `AWS_CA_BUNDLE` environment variable. " +
 					"(Setting `ca_bundle` in the shared config file is not supported.)",
 			},
-			"default_tags": {
-				Type:        schema.TypeList,
-				Optional:    true,
-				MaxItems:    1,
-				Description: "Configuration block with settings to default resource tags across all resources.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"tags": {
-							Type:        schema.TypeMap,
-							Optional:    true,
-							Elem:        &schema.Schema{Type: schema.TypeString},
-							Description: "Resource tags to default across all resources",
-						},
-					},
-				},
-			},
-			"ec2_metadata_service_endpoint": {
-				Type:     schema.TypeString,
+			"ec2_metadata_service_endpoint": schema.StringAttribute{
 				Optional: true,
 				Description: "Address of the EC2 metadata service endpoint to use. " +
 					"Can also be configured using the `AWS_EC2_METADATA_SERVICE_ENDPOINT` environment variable.",
 			},
-			"ec2_metadata_service_endpoint_mode": {
-				Type:     schema.TypeString,
+			"ec2_metadata_service_endpoint_mode": schema.StringAttribute{
 				Optional: true,
-				Description: "Protocol to use with EC2 metadata service endpoint." +
+				Description: "Protocol to use with EC2 metadata service endpoint. " +
 					"Valid values are `IPv4` and `IPv6`. Can also be configured using the `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE` environment variable.",
 			},
-			"endpoints": endpointsSchema(),
-			"forbidden_account_ids": {
-				Type:          schema.TypeSet,
-				Elem:          &schema.Schema{Type: schema.TypeString},
-				Optional:      true,
-				ConflictsWith: []string{"allowed_account_ids"},
-				Set:           schema.HashString,
+			"forbidden_account_ids": schema.SetAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Description: "List of forbidden AWS account IDs to prevent you from mistakenly using an incorrect one. " +
+					"Conflicts with `allowed_account_ids`.",
 			},
-			"http_proxy": {
-				Type:     schema.TypeString,
+			"http_proxy": schema.StringAttribute{
 				Optional: true,
 				Description: "The address of an HTTP proxy to use when accessing the AWS API. " +
 					"Can also be configured using the `HTTP_PROXY` or `HTTPS_PROXY` environment variables.",
 			},
-			"ignore_tags": {
-				Type:        schema.TypeList,
-				Optional:    true,
-				MaxItems:    1,
-				Description: "Configuration block with settings to ignore resource tags across all resources.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"keys": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Elem:        &schema.Schema{Type: schema.TypeString},
-							Set:         schema.HashString,
-							Description: "Resource tag keys to ignore across all resources.",
-						},
-						"key_prefixes": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Elem:        &schema.Schema{Type: schema.TypeString},
-							Set:         schema.HashString,
-							Description: "Resource tag key prefixes to ignore across all resources.",
-						},
-					},
-				},
-			},
-			"insecure": {
-				Type:     schema.TypeBool,
+			"insecure": schema.BoolAttribute{
 				Optional: true,
 				Description: "Explicitly allow the provider to perform \"insecure\" SSL requests. If omitted, " +
 					"default value is `false`",
 			},
-			"max_retries": {
-				Type:     schema.TypeInt,
+			"max_retries": schema.Int64Attribute{
 				Optional: true,
-				Description: "The maximum number of times an AWS API request is\n" +
-					"being executed. If the API request still fails, an error is\n" +
+				Description: "The maximum number of times an AWS API request is " +
+					"being executed. If the API request still fails, an error is " +
 					"thrown.",
+				Validators: []validator.Int64{
+					int64validator.AtLeast(0),
+				},
 			},
-			"profile": {
-				Type:     schema.TypeString,
+			"profile": schema.StringAttribute{
 				Optional: true,
-				Description: "The profile for API operations. If not set, the default profile\n" +
+				Description: "The profile for API operations. If not set, the default profile " +
 					"created with `aws configure` will be used.",
 			},
-			"region": {
-				Type:     schema.TypeString,
+			"region": schema.StringAttribute{
 				Optional: true,
-				Description: "The region where AWS operations will take place. Examples\n" +
-					"are us-east-1, us-west-2, etc.", // lintignore:AWSAT003,
+				Description: "The region where AWS operations will take place. Examples " +
+					"are us-east-1, us-west-2, etc.",
 			},
-			"s3_force_path_style": {
-				Type:       schema.TypeBool,
-				Optional:   true,
-				Deprecated: "Use s3_use_path_style instead.",
-				Description: "Set this to true to enable the request to use path-style addressing,\n" +
-					"i.e., https://s3.amazonaws.com/BUCKET/KEY. By default, the S3 client will\n" +
-					"use virtual hosted bucket addressing when possible\n" +
-					"(https://BUCKET.s3.amazonaws.com/KEY). Specific to the Amazon S3 service.",
+			"s3_force_path_style": schema.BoolAttribute{
+				Optional:           true,
+				DeprecationMessage: "The provider has no Amazon S3 resources. This argument has no effect and will be removed.",
+				Description:        "Has no effect.",
 			},
-			"s3_use_path_style": {
-				Type:     schema.TypeBool,
-				Optional: true,
-				Description: "Set this to true to enable the request to use path-style addressing,\n" +
-					"i.e., https://s3.amazonaws.com/BUCKET/KEY. By default, the S3 client will\n" +
-					"use virtual hosted bucket addressing when possible\n" +
-					"(https://BUCKET.s3.amazonaws.com/KEY). Specific to the Amazon S3 service.",
+			"s3_use_path_style": schema.BoolAttribute{
+				Optional:           true,
+				DeprecationMessage: "The provider has no Amazon S3 resources. This argument has no effect and will be removed.",
+				Description:        "Has no effect.",
 			},
-			"secret_key": {
-				Type:     schema.TypeString,
-				Optional: true,
-				Description: "The secret key for API operations. You can retrieve this\n" +
+			"secret_key": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				Description: "The secret key for API operations. You can retrieve this " +
 					"from the 'Security & Credentials' section of the AWS console.",
 			},
-			"shared_config_files": {
-				Type:        schema.TypeList,
+			"shared_config_files": schema.ListAttribute{
+				ElementType: types.StringType,
 				Optional:    true,
 				Description: "List of paths to shared config files. If not set, defaults to [~/.aws/config].",
-				Elem:        &schema.Schema{Type: schema.TypeString},
 			},
-			"shared_credentials_file": {
-				Type:          schema.TypeString,
-				Optional:      true,
-				Deprecated:    "Use shared_credentials_files instead.",
-				ConflictsWith: []string{"shared_credentials_files"},
-				Description:   "The path to the shared credentials file. If not set, defaults to ~/.aws/credentials.",
+			"shared_credentials_file": schema.StringAttribute{
+				Optional:           true,
+				DeprecationMessage: "Use shared_credentials_files instead.",
+				Description:        "The path to the shared credentials file. If not set, defaults to ~/.aws/credentials.",
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("shared_credentials_files")),
+				},
 			},
-			"shared_credentials_files": {
-				Type:          schema.TypeList,
-				Optional:      true,
-				ConflictsWith: []string{"shared_credentials_file"},
-				Description:   "List of paths to shared credentials files. If not set, defaults to [~/.aws/credentials].",
-				Elem:          &schema.Schema{Type: schema.TypeString},
+			"shared_credentials_files": schema.ListAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Description: "List of paths to shared credentials files. If not set, defaults to [~/.aws/credentials].",
 			},
-			"skip_credentials_validation": {
-				Type:     schema.TypeBool,
+			"skip_credentials_validation": schema.BoolAttribute{
 				Optional: true,
 				Description: "Skip the credentials validation via STS API. " +
 					"Used for AWS API implementations that do not have STS available/implemented.",
 			},
-			"skip_get_ec2_platforms": {
-				Type:     schema.TypeBool,
-				Optional: true,
-				Description: "Skip getting the supported EC2 platforms. " +
-					"Used by users that don't have ec2:DescribeAccountAttributes permissions.",
+			"skip_get_ec2_platforms": schema.BoolAttribute{
+				Optional:           true,
+				DeprecationMessage: "EC2-Classic is retired. This argument has no effect and will be removed.",
+				Description:        "Has no effect.",
 			},
-			"skip_metadata_api_check": {
-				Type:         nullable.TypeNullableBool,
-				Optional:     true,
-				ValidateFunc: nullable.ValidateTypeStringNullableBool,
+			"skip_metadata_api_check": schema.StringAttribute{
+				Optional: true,
 				Description: "Skip the AWS Metadata API check. " +
 					"Used for AWS API implementations that do not have a metadata api endpoint.",
+				Validators: []validator.String{
+					framework.ValidNullableBool(),
+				},
 			},
-			"skip_region_validation": {
-				Type:     schema.TypeBool,
+			"skip_region_validation": schema.BoolAttribute{
 				Optional: true,
 				Description: "Skip static validation of region name. " +
 					"Used by users of alternative AWS-like APIs or users w/ access to regions that are not public (yet).",
 			},
-			"skip_requesting_account_id": {
-				Type:     schema.TypeBool,
+			"skip_requesting_account_id": schema.BoolAttribute{
 				Optional: true,
 				Description: "Skip requesting the account ID. " +
 					"Used for AWS API implementations that do not have IAM/STS API and/or metadata API.",
 			},
-			"sts_region": {
-				Type:     schema.TypeString,
+			"sts_region": schema.StringAttribute{
 				Optional: true,
-				Description: "The region where AWS STS operations will take place. Examples\n" +
-					"are us-east-1 and us-west-2.", // lintignore:AWSAT003,
+				Description: "The region where AWS STS operations will take place. Examples " +
+					"are us-east-1 and us-west-2.",
 			},
-			"token": {
-				Type:     schema.TypeString,
-				Optional: true,
-				Description: "session token. A session token is only required if you are\n" +
+			"token": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				Description: "session token. A session token is only required if you are " +
 					"using temporary security credentials.",
 			},
-			"use_dualstack_endpoint": {
-				Type:        schema.TypeBool,
+			"use_dualstack_endpoint": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Resolve an endpoint with DualStack capability",
 			},
-			"use_fips_endpoint": {
-				Type:        schema.TypeBool,
+			"use_fips_endpoint": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Resolve an endpoint with FIPS capability",
 			},
 		},
-
-		DataSourcesMap: map[string]*schema.Resource{
-			"awsutils_ec2_client_vpn_export_client_config": ec2.DataSourceEC2ExportClientVpnClientConfiguration(),
-			"awsutils_caller_identity":                     sts.DataSourceCallerIdentity(),
-		},
-
-		ResourcesMap: map[string]*schema.Resource{
-			"awsutils_default_vpc_deletion":               ec2.ResourceDefaultVpcDeletion(),
-			"awsutils_expiring_iam_access_key":            iam.ResourceExpiringAccessKey(),
-			"awsutils_guardduty_organization_settings":    guardduty.ResourceAwsUtilsGuardDutyOrganizationSettings(),
-			"awsutils_macie2_organization_settings":       macie2.ResourceAwsUtilsMacie2OrganizationSettings(),
-			"awsutils_security_hub_control_disablement":   securityhub.ResourceSecurityHubControlDisablement(),
-			"awsutils_security_hub_organization_settings": securityhub.ResourceSecurityHubOrganizationSettings(),
+		Blocks: map[string]schema.Block{
+			"assume_role": schema.ListNestedBlock{
+				Description: "Configuration of an IAM role to assume before making API calls. " +
+					"Several blocks chain: each role is assumed with the credentials of the one before it.",
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"duration": schema.StringAttribute{
+							Optional:    true,
+							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+							Validators: []validator.String{
+								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
+								stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("duration_seconds")),
+							},
+						},
+						"duration_seconds": schema.Int64Attribute{
+							Optional:           true,
+							DeprecationMessage: "Use assume_role.duration instead",
+							Description:        "The duration, in seconds, of the role session.",
+							Validators: []validator.Int64{
+								int64validator.Between(int64(minAssumeRoleDuration.Seconds()), int64(maxAssumeRoleDuration.Seconds())),
+							},
+						},
+						"external_id":  externalIDAttribute(),
+						"policy":       policyAttribute(),
+						"policy_arns":  policyARNsAttribute(),
+						"role_arn":     roleARNAttribute(),
+						"session_name": sessionNameAttribute(),
+						"source_identity": schema.StringAttribute{
+							Optional:    true,
+							Description: "Source identity specified by the principal assuming the role.",
+							Validators:  sessionNameValidators(),
+						},
+						"tags": schema.MapAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+							Description: "Assume role session tags.",
+						},
+						"transitive_tag_keys": schema.SetAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+							Description: "Assume role session tag keys to pass to any subsequent sessions.",
+						},
+					},
+				},
+			},
+			"assume_role_with_web_identity": schema.ListNestedBlock{
+				Description: "Configuration of an IAM role to assume with a web identity token before making API calls.",
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(1),
+				},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"duration": schema.StringAttribute{
+							Optional:    true,
+							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+							Validators: []validator.String{
+								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
+							},
+						},
+						"policy":       policyAttribute(),
+						"policy_arns":  policyARNsAttribute(),
+						"role_arn":     roleARNAttribute(),
+						"session_name": sessionNameAttribute(),
+						"web_identity_token": schema.StringAttribute{
+							Optional:  true,
+							Sensitive: true,
+							Validators: []validator.String{
+								stringvalidator.LengthBetween(4, 20000),
+								stringvalidator.ExactlyOneOf(path.MatchRelative().AtParent().AtName("web_identity_token_file")),
+							},
+						},
+						"web_identity_token_file": schema.StringAttribute{
+							Optional: true,
+						},
+					},
+				},
+			},
+			"default_tags": schema.ListNestedBlock{
+				DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
+				Description:        "Has no effect.",
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(1),
+				},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"tags": schema.MapAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+						},
+					},
+				},
+			},
+			"endpoints": schema.SetNestedBlock{
+				Description: "Custom service endpoints.",
+				NestedObject: schema.NestedBlockObject{
+					Attributes: endpointsAttributes(),
+				},
+			},
+			"ignore_tags": schema.ListNestedBlock{
+				DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
+				Description:        "Has no effect.",
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(1),
+				},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"keys": schema.SetAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+						},
+						"key_prefixes": schema.SetAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+						},
+					},
+				},
+			},
 		},
 	}
-
-	provider.ConfigureContextFunc = func(ctx context.Context, d *schema.ResourceData) (interface{}, diag.Diagnostics) {
-		terraformVersion := provider.TerraformVersion
-		if terraformVersion == "" {
-			// Terraform 0.12 introduced this field to the protocol
-			// We can therefore assume that if it's missing it's 0.10 or 0.11
-			terraformVersion = "0.11+compatible"
-		}
-		return providerConfigure(ctx, d, terraformVersion)
-	}
-
-	return provider, nil
 }
 
-func providerConfigure(ctx context.Context, d *schema.ResourceData, terraformVersion string) (interface{}, diag.Diagnostics) {
-	config := conns.Config{
-		AccessKey:                      d.Get("access_key").(string),
-		DefaultTagsConfig:              expandProviderDefaultTags(d.Get("default_tags").([]interface{})),
-		CustomCABundle:                 d.Get("custom_ca_bundle").(string),
-		EC2MetadataServiceEndpoint:     d.Get("ec2_metadata_service_endpoint").(string),
-		EC2MetadataServiceEndpointMode: d.Get("ec2_metadata_service_endpoint_mode").(string),
-		Endpoints:                      make(map[string]string),
-		HTTPProxy:                      d.Get("http_proxy").(string),
-		IgnoreTagsConfig:               expandProviderIgnoreTags(d.Get("ignore_tags").([]interface{})),
-		Insecure:                       d.Get("insecure").(bool),
-		MaxRetries:                     25, // Set default here, not in schema (muxing with v6 provider).
-		Profile:                        d.Get("profile").(string),
-		Region:                         d.Get("region").(string),
-		S3UsePathStyle:                 d.Get("s3_use_path_style").(bool) || d.Get("s3_force_path_style").(bool),
-		SecretKey:                      d.Get("secret_key").(string),
-		SkipCredsValidation:            d.Get("skip_credentials_validation").(bool),
-		SkipGetEC2Platforms:            d.Get("skip_get_ec2_platforms").(bool),
-		SkipRegionValidation:           d.Get("skip_region_validation").(bool),
-		SkipRequestingAccountId:        d.Get("skip_requesting_account_id").(bool),
-		STSRegion:                      d.Get("sts_region").(string),
-		TerraformVersion:               terraformVersion,
-		Token:                          d.Get("token").(string),
-		UseDualStackEndpoint:           d.Get("use_dualstack_endpoint").(bool),
-		UseFIPSEndpoint:                d.Get("use_fips_endpoint").(bool),
+func externalIDAttribute() schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:    true,
+		Description: "A unique identifier that might be required when you assume a role in another account.",
+		Validators: []validator.String{
+			stringvalidator.LengthBetween(2, 1224),
+			stringvalidator.RegexMatches(regexp.MustCompile(`^[\w+=,.@:/\-]*$`), "must contain only alphanumeric characters and +=,.@:/-_"),
+		},
 	}
+}
 
-	if v, ok := d.GetOk("max_retries"); ok {
-		config.MaxRetries = v.(int)
+func policyAttribute() schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:    true,
+		Description: "IAM Policy JSON describing further restricting permissions for the IAM Role being assumed.",
 	}
+}
 
-	if raw := d.Get("shared_config_files").([]interface{}); len(raw) != 0 {
-		l := make([]string, len(raw))
-		for i, v := range raw {
-			l[i] = v.(string)
+func policyARNsAttribute() schema.SetAttribute {
+	return schema.SetAttribute{
+		ElementType: types.StringType,
+		Optional:    true,
+		Description: "Amazon Resource Names (ARNs) of IAM Policies describing further restricting permissions for the IAM Role being assumed.",
+		Validators: []validator.Set{
+			setvalidator.ValueStringsAre(framework.ValidARN()),
+		},
+	}
+}
+
+func roleARNAttribute() schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:    true,
+		Description: "Amazon Resource Name (ARN) of an IAM Role to assume prior to making API calls.",
+		Validators: []validator.String{
+			framework.ValidARN(),
+		},
+	}
+}
+
+func sessionNameAttribute() schema.StringAttribute {
+	return schema.StringAttribute{
+		Optional:    true,
+		Description: "An identifier for the assumed role session.",
+		Validators:  sessionNameValidators(),
+	}
+}
+
+func sessionNameValidators() []validator.String {
+	return []validator.String{
+		stringvalidator.LengthBetween(2, 64),
+		stringvalidator.RegexMatches(regexp.MustCompile(`^[\w+=,.@\-]*$`), "must contain only alphanumeric characters and +=,.@-_"),
+	}
+}
+
+func endpointsAttributes() map[string]schema.Attribute {
+	attributes := make(map[string]schema.Attribute)
+	for _, service := range conns.Services() {
+		attributes[service] = schema.StringAttribute{
+			Optional:    true,
+			Description: "Use this to override the default service endpoint URL",
 		}
-		config.SharedConfigFiles = l
 	}
 
-	if v := d.Get("shared_credentials_file").(string); v != "" {
+	return attributes
+}
+
+type providerModel struct {
+	AccessKey                      types.String                     `tfsdk:"access_key"`
+	AllowedAccountIDs              types.Set                        `tfsdk:"allowed_account_ids"`
+	AssumeRole                     []assumeRoleModel                `tfsdk:"assume_role"`
+	AssumeRoleWithWebIdentity      []assumeRoleWithWebIdentityModel `tfsdk:"assume_role_with_web_identity"`
+	CustomCABundle                 types.String                     `tfsdk:"custom_ca_bundle"`
+	DefaultTags                    types.List                       `tfsdk:"default_tags"`
+	EC2MetadataServiceEndpoint     types.String                     `tfsdk:"ec2_metadata_service_endpoint"`
+	EC2MetadataServiceEndpointMode types.String                     `tfsdk:"ec2_metadata_service_endpoint_mode"`
+	Endpoints                      []types.Object                   `tfsdk:"endpoints"`
+	ForbiddenAccountIDs            types.Set                        `tfsdk:"forbidden_account_ids"`
+	HTTPProxy                      types.String                     `tfsdk:"http_proxy"`
+	IgnoreTags                     types.List                       `tfsdk:"ignore_tags"`
+	Insecure                       types.Bool                       `tfsdk:"insecure"`
+	MaxRetries                     types.Int64                      `tfsdk:"max_retries"`
+	Profile                        types.String                     `tfsdk:"profile"`
+	Region                         types.String                     `tfsdk:"region"`
+	S3ForcePathStyle               types.Bool                       `tfsdk:"s3_force_path_style"`
+	S3UsePathStyle                 types.Bool                       `tfsdk:"s3_use_path_style"`
+	SecretKey                      types.String                     `tfsdk:"secret_key"`
+	SharedConfigFiles              types.List                       `tfsdk:"shared_config_files"`
+	SharedCredentialsFile          types.String                     `tfsdk:"shared_credentials_file"`
+	SharedCredentialsFiles         types.List                       `tfsdk:"shared_credentials_files"`
+	SkipCredentialsValidation      types.Bool                       `tfsdk:"skip_credentials_validation"`
+	SkipGetEC2Platforms            types.Bool                       `tfsdk:"skip_get_ec2_platforms"`
+	SkipMetadataAPICheck           types.String                     `tfsdk:"skip_metadata_api_check"`
+	SkipRegionValidation           types.Bool                       `tfsdk:"skip_region_validation"`
+	SkipRequestingAccountID        types.Bool                       `tfsdk:"skip_requesting_account_id"`
+	STSRegion                      types.String                     `tfsdk:"sts_region"`
+	Token                          types.String                     `tfsdk:"token"`
+	UseDualStackEndpoint           types.Bool                       `tfsdk:"use_dualstack_endpoint"`
+	UseFIPSEndpoint                types.Bool                       `tfsdk:"use_fips_endpoint"`
+}
+
+type assumeRoleModel struct {
+	Duration          types.String `tfsdk:"duration"`
+	DurationSeconds   types.Int64  `tfsdk:"duration_seconds"`
+	ExternalID        types.String `tfsdk:"external_id"`
+	Policy            types.String `tfsdk:"policy"`
+	PolicyARNs        types.Set    `tfsdk:"policy_arns"`
+	RoleARN           types.String `tfsdk:"role_arn"`
+	SessionName       types.String `tfsdk:"session_name"`
+	SourceIdentity    types.String `tfsdk:"source_identity"`
+	Tags              types.Map    `tfsdk:"tags"`
+	TransitiveTagKeys types.Set    `tfsdk:"transitive_tag_keys"`
+}
+
+type assumeRoleWithWebIdentityModel struct {
+	Duration             types.String `tfsdk:"duration"`
+	Policy               types.String `tfsdk:"policy"`
+	PolicyARNs           types.Set    `tfsdk:"policy_arns"`
+	RoleARN              types.String `tfsdk:"role_arn"`
+	SessionName          types.String `tfsdk:"session_name"`
+	WebIdentityToken     types.String `tfsdk:"web_identity_token"`
+	WebIdentityTokenFile types.String `tfsdk:"web_identity_token_file"`
+}
+
+func (p *awsutilsProvider) Configure(ctx context.Context, request provider.ConfigureRequest, response *provider.ConfigureResponse) {
+	var data providerModel
+	response.Diagnostics.Append(request.Config.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
+	config := expandConfig(ctx, &data, &response.Diagnostics)
+	if response.Diagnostics.HasError() {
+		return
+	}
+	config.TerraformVersion = request.TerraformVersion
+
+	client, diags := config.Client(ctx)
+	response.Diagnostics.Append(diags...)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
+	response.DataSourceData = client
+	response.ResourceData = client
+}
+
+func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnostics) *conns.Config {
+	config := &conns.Config{
+		AccessKey:                      data.AccessKey.ValueString(),
+		AllowedAccountIDs:              framework.ExpandStringSet(ctx, data.AllowedAccountIDs, diags),
+		CustomCABundle:                 data.CustomCABundle.ValueString(),
+		EC2MetadataServiceEndpoint:     data.EC2MetadataServiceEndpoint.ValueString(),
+		EC2MetadataServiceEndpointMode: data.EC2MetadataServiceEndpointMode.ValueString(),
+		Endpoints:                      expandEndpoints(data.Endpoints),
+		ForbiddenAccountIDs:            framework.ExpandStringSet(ctx, data.ForbiddenAccountIDs, diags),
+		Insecure:                       data.Insecure.ValueBool(),
+		MaxRetries:                     conns.DefaultMaxRetries,
+		Profile:                        data.Profile.ValueString(),
+		Region:                         data.Region.ValueString(),
+		SecretKey:                      data.SecretKey.ValueString(),
+		SharedConfigFiles:              expandStringList(ctx, data.SharedConfigFiles, diags),
+		SharedCredentialsFiles:         expandStringList(ctx, data.SharedCredentialsFiles, diags),
+		SkipCredsValidation:            data.SkipCredentialsValidation.ValueBool(),
+		SkipRegionValidation:           data.SkipRegionValidation.ValueBool(),
+		SkipRequestingAccountID:        data.SkipRequestingAccountID.ValueBool(),
+		STSRegion:                      data.STSRegion.ValueString(),
+		Token:                          data.Token.ValueString(),
+		UseDualStackEndpoint:           data.UseDualStackEndpoint.ValueBool(),
+		UseFIPSEndpoint:                data.UseFIPSEndpoint.ValueBool(),
+	}
+
+	if !data.MaxRetries.IsNull() && !data.MaxRetries.IsUnknown() {
+		config.MaxRetries = int(data.MaxRetries.ValueInt64())
+	}
+
+	// aws-sdk-go-base tells "no proxy configured" from "proxy set to the empty string" by a nil pointer.
+	if !data.HTTPProxy.IsNull() && !data.HTTPProxy.IsUnknown() {
+		config.HTTPProxy = data.HTTPProxy.ValueStringPointer()
+	}
+
+	if v := data.SharedCredentialsFile.ValueString(); v != "" {
 		config.SharedCredentialsFiles = []string{v}
 	}
 
-	if raw := d.Get("shared_credentials_files").([]interface{}); len(raw) != 0 {
-		l := make([]string, len(raw))
-		for i, v := range raw {
-			l[i] = v.(string)
-		}
-		config.SharedCredentialsFiles = l
-	}
-
-	if l, ok := d.Get("assume_role").([]interface{}); ok && len(l) > 0 && l[0] != nil {
-		config.AssumeRole = expandAssumeRole(l[0].(map[string]interface{}))
-		log.Printf("[INFO] assume_role configuration set: (ARN: %q, SessionID: %q, ExternalID: %q)", config.AssumeRole.RoleARN, config.AssumeRole.SessionName, config.AssumeRole.ExternalID)
-	}
-
-	if l, ok := d.Get("assume_role_with_web_identity").([]interface{}); ok && len(l) > 0 && l[0] != nil {
-		config.AssumeRoleWithWebIdentity = expandAssumeRoleWithWebIdentity(l[0].(map[string]interface{}))
-		log.Printf("[INFO] assume_role_with_web_identity configuration set: (ARN: %q, SessionID: %q)", config.AssumeRoleWithWebIdentity.RoleARN, config.AssumeRoleWithWebIdentity.SessionName)
-	}
-
-	if err := expandEndpoints(d.Get("endpoints").(*schema.Set).List(), config.Endpoints); err != nil {
-		return nil, diag.FromErr(err)
-	}
-
-	if v, ok := d.GetOk("allowed_account_ids"); ok {
-		for _, accountIDRaw := range v.(*schema.Set).List() {
-			config.AllowedAccountIds = append(config.AllowedAccountIds, accountIDRaw.(string))
-		}
-	}
-
-	if v, ok := d.GetOk("forbidden_account_ids"); ok {
-		for _, accountIDRaw := range v.(*schema.Set).List() {
-			config.ForbiddenAccountIds = append(config.ForbiddenAccountIds, accountIDRaw.(string))
-		}
-	}
-
-	if v, null, _ := nullable.Bool(d.Get("skip_metadata_api_check").(string)).Value(); !null {
-		if v {
+	if v := data.SkipMetadataAPICheck.ValueString(); v != "" {
+		if skip, _ := strconv.ParseBool(v); skip {
 			config.EC2MetadataServiceEnableState = imds.ClientDisabled
 		} else {
 			config.EC2MetadataServiceEnableState = imds.ClientEnabled
 		}
 	}
 
-	return config.Client(ctx)
-}
-
-func assumeRoleSchema() *schema.Schema {
-	return &schema.Schema{
-		Type:     schema.TypeList,
-		Optional: true,
-		MaxItems: 1,
-		Elem: &schema.Resource{
-			Schema: map[string]*schema.Schema{
-				"duration": {
-					Type:          schema.TypeString,
-					Optional:      true,
-					Description:   "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
-					ValidateFunc:  validAssumeRoleDuration,
-					ConflictsWith: []string{"assume_role.0.duration_seconds"},
-				},
-				"duration_seconds": {
-					Type:          schema.TypeInt,
-					Optional:      true,
-					Deprecated:    "Use assume_role.duration instead",
-					Description:   "The duration, in seconds, of the role session.",
-					ValidateFunc:  validation.IntBetween(900, 43200),
-					ConflictsWith: []string{"assume_role.0.duration"},
-				},
-				"external_id": {
-					Type:        schema.TypeString,
-					Optional:    true,
-					Description: "A unique identifier that might be required when you assume a role in another account.",
-					ValidateFunc: validation.All(
-						validation.StringLenBetween(2, 1224),
-						validation.StringMatch(regexp.MustCompile(`[\w+=,.@:\/\-]*`), ""),
-					),
-				},
-				"policy": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "IAM Policy JSON describing further restricting permissions for the IAM Role being assumed.",
-					ValidateFunc: validation.StringIsJSON,
-				},
-				"policy_arns": {
-					Type:        schema.TypeSet,
-					Optional:    true,
-					Description: "Amazon Resource Names (ARNs) of IAM Policies describing further restricting permissions for the IAM Role being assumed.",
-					Elem: &schema.Schema{
-						Type:         schema.TypeString,
-						ValidateFunc: verify.ValidARN,
-					},
-				},
-				"role_arn": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "Amazon Resource Name (ARN) of an IAM Role to assume prior to making API calls.",
-					ValidateFunc: verify.ValidARN,
-				},
-				"session_name": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "An identifier for the assumed role session.",
-					ValidateFunc: validAssumeRoleSessionName,
-				},
-				"tags": {
-					Type:        schema.TypeMap,
-					Optional:    true,
-					Description: "Assume role session tags.",
-					Elem:        &schema.Schema{Type: schema.TypeString},
-				},
-				"transitive_tag_keys": {
-					Type:        schema.TypeSet,
-					Optional:    true,
-					Description: "Assume role session tag keys to pass to any subsequent sessions.",
-					Elem:        &schema.Schema{Type: schema.TypeString},
-				},
-			},
-		},
-	}
-}
-
-func assumeRoleWithWebIdentitySchema() *schema.Schema {
-	return &schema.Schema{
-		Type:     schema.TypeList,
-		Optional: true,
-		MaxItems: 1,
-		Elem: &schema.Resource{
-			Schema: map[string]*schema.Schema{
-				"duration": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
-					ValidateFunc: validAssumeRoleDuration,
-				},
-				"policy": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "IAM Policy JSON describing further restricting permissions for the IAM Role being assumed.",
-					ValidateFunc: validation.StringIsJSON,
-				},
-				"policy_arns": {
-					Type:        schema.TypeSet,
-					Optional:    true,
-					Description: "Amazon Resource Names (ARNs) of IAM Policies describing further restricting permissions for the IAM Role being assumed.",
-					Elem: &schema.Schema{
-						Type:         schema.TypeString,
-						ValidateFunc: verify.ValidARN,
-					},
-				},
-				"role_arn": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "Amazon Resource Name (ARN) of an IAM Role to assume prior to making API calls.",
-					ValidateFunc: verify.ValidARN,
-				},
-				"session_name": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					Description:  "An identifier for the assumed role session.",
-					ValidateFunc: validAssumeRoleSessionName,
-				},
-				"web_identity_token": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					ValidateFunc: validation.StringLenBetween(4, 20000),
-					ExactlyOneOf: []string{"assume_role_with_web_identity.0.web_identity_token", "assume_role_with_web_identity.0.web_identity_token_file"},
-				},
-				"web_identity_token_file": {
-					Type:         schema.TypeString,
-					Optional:     true,
-					ExactlyOneOf: []string{"assume_role_with_web_identity.0.web_identity_token", "assume_role_with_web_identity.0.web_identity_token_file"},
-				},
-			},
-		},
-	}
-}
-
-func endpointsSchema() *schema.Schema {
-	endpointsAttributes := make(map[string]*schema.Schema)
-
-	for _, serviceKey := range names.Aliases() {
-		endpointsAttributes[serviceKey] = &schema.Schema{
-			Type:        schema.TypeString,
-			Optional:    true,
-			Default:     "",
-			Description: "Use this to override the default service endpoint URL",
+	for i := range data.AssumeRole {
+		if assumeRole := expandAssumeRole(ctx, &data.AssumeRole[i], diags); assumeRole.RoleARN != "" {
+			config.AssumeRole = append(config.AssumeRole, assumeRole)
 		}
 	}
 
-	return &schema.Schema{
-		Type:     schema.TypeSet,
-		Optional: true,
-		Elem: &schema.Resource{
-			Schema: endpointsAttributes,
-		},
+	if len(data.AssumeRoleWithWebIdentity) > 0 {
+		config.AssumeRoleWithWebIdentity = expandAssumeRoleWithWebIdentity(ctx, &data.AssumeRoleWithWebIdentity[0], diags)
 	}
+
+	return config
 }
 
-func expandAssumeRole(m map[string]interface{}) *awsbase.AssumeRole {
-	assumeRole := awsbase.AssumeRole{}
-
-	if v, ok := m["duration"].(string); ok && v != "" {
-		duration, _ := time.ParseDuration(v)
-		assumeRole.Duration = duration
+func expandAssumeRole(ctx context.Context, data *assumeRoleModel, diags *diag.Diagnostics) awsbase.AssumeRole {
+	assumeRole := awsbase.AssumeRole{
+		ExternalID:        data.ExternalID.ValueString(),
+		Policy:            data.Policy.ValueString(),
+		PolicyARNs:        framework.ExpandStringSet(ctx, data.PolicyARNs, diags),
+		RoleARN:           data.RoleARN.ValueString(),
+		SessionName:       data.SessionName.ValueString(),
+		SourceIdentity:    data.SourceIdentity.ValueString(),
+		TransitiveTagKeys: framework.ExpandStringSet(ctx, data.TransitiveTagKeys, diags),
 	}
 
-	if v, ok := m["duration_seconds"].(int); ok && v != 0 {
+	// The value passed validation, so it parses.
+	if v := data.Duration.ValueString(); v != "" {
+		assumeRole.Duration, _ = time.ParseDuration(v)
+	} else if v := data.DurationSeconds.ValueInt64(); v != 0 {
 		assumeRole.Duration = time.Duration(v) * time.Second
 	}
 
-	if v, ok := m["external_id"].(string); ok && v != "" {
-		assumeRole.ExternalID = v
+	if !data.Tags.IsNull() && !data.Tags.IsUnknown() {
+		diags.Append(data.Tags.ElementsAs(ctx, &assumeRole.Tags, false)...)
 	}
 
-	if v, ok := m["policy"].(string); ok && v != "" {
-		assumeRole.Policy = v
-	}
-
-	if policyARNSet, ok := m["policy_arns"].(*schema.Set); ok && policyARNSet.Len() > 0 {
-		for _, policyARNRaw := range policyARNSet.List() {
-			policyARN, ok := policyARNRaw.(string)
-
-			if !ok {
-				continue
-			}
-
-			assumeRole.PolicyARNs = append(assumeRole.PolicyARNs, policyARN)
-		}
-	}
-
-	if v, ok := m["role_arn"].(string); ok && v != "" {
-		assumeRole.RoleARN = v
-	}
-
-	if v, ok := m["session_name"].(string); ok && v != "" {
-		assumeRole.SessionName = v
-	}
-
-	if tagMapRaw, ok := m["tags"].(map[string]interface{}); ok && len(tagMapRaw) > 0 {
-		assumeRole.Tags = make(map[string]string)
-
-		for k, vRaw := range tagMapRaw {
-			v, ok := vRaw.(string)
-
-			if !ok {
-				continue
-			}
-
-			assumeRole.Tags[k] = v
-		}
-	}
-
-	if transitiveTagKeySet, ok := m["transitive_tag_keys"].(*schema.Set); ok && transitiveTagKeySet.Len() > 0 {
-		for _, transitiveTagKeyRaw := range transitiveTagKeySet.List() {
-			transitiveTagKey, ok := transitiveTagKeyRaw.(string)
-
-			if !ok {
-				continue
-			}
-
-			assumeRole.TransitiveTagKeys = append(assumeRole.TransitiveTagKeys, transitiveTagKey)
-		}
-	}
-
-	return &assumeRole
+	return assumeRole
 }
 
-func expandAssumeRoleWithWebIdentity(m map[string]interface{}) *awsbase.AssumeRoleWithWebIdentity {
-	assumeRole := awsbase.AssumeRoleWithWebIdentity{}
-
-	if v, ok := m["duration"].(string); ok && v != "" {
-		duration, _ := time.ParseDuration(v)
-		assumeRole.Duration = duration
+func expandAssumeRoleWithWebIdentity(ctx context.Context, data *assumeRoleWithWebIdentityModel, diags *diag.Diagnostics) *awsbase.AssumeRoleWithWebIdentity {
+	assumeRole := &awsbase.AssumeRoleWithWebIdentity{
+		Policy:               data.Policy.ValueString(),
+		PolicyARNs:           framework.ExpandStringSet(ctx, data.PolicyARNs, diags),
+		RoleARN:              data.RoleARN.ValueString(),
+		SessionName:          data.SessionName.ValueString(),
+		WebIdentityToken:     data.WebIdentityToken.ValueString(),
+		WebIdentityTokenFile: data.WebIdentityTokenFile.ValueString(),
 	}
 
-	if v, ok := m["duration_seconds"].(int); ok && v != 0 {
-		assumeRole.Duration = time.Duration(v) * time.Second
+	if v := data.Duration.ValueString(); v != "" {
+		assumeRole.Duration, _ = time.ParseDuration(v)
 	}
 
-	if v, ok := m["policy"].(string); ok && v != "" {
-		assumeRole.Policy = v
-	}
+	return assumeRole
+}
 
-	if policyARNSet, ok := m["policy_arns"].(*schema.Set); ok && policyARNSet.Len() > 0 {
-		for _, policyARNRaw := range policyARNSet.List() {
-			policyARN, ok := policyARNRaw.(string)
-
-			if !ok {
+// expandEndpoints merges the `endpoints` blocks. The first block that sets a service wins.
+// Environment variables such as AWS_ENDPOINT_URL_EC2 are handled by the AWS SDK.
+func expandEndpoints(blocks []types.Object) map[string]string {
+	endpoints := make(map[string]string)
+	for _, block := range blocks {
+		for service, value := range block.Attributes() {
+			v, ok := value.(types.String)
+			if !ok || v.ValueString() == "" {
 				continue
 			}
-
-			assumeRole.PolicyARNs = append(assumeRole.PolicyARNs, policyARN)
+			if _, ok := endpoints[service]; !ok {
+				endpoints[service] = v.ValueString()
+			}
 		}
 	}
 
-	if v, ok := m["role_arn"].(string); ok && v != "" {
-		assumeRole.RoleARN = v
-	}
-
-	if v, ok := m["session_name"].(string); ok && v != "" {
-		assumeRole.SessionName = v
-	}
-
-	if v, ok := m["web_identity_token"].(string); ok && v != "" {
-		assumeRole.WebIdentityToken = v
-	}
-
-	if v, ok := m["web_identity_token_file"].(string); ok && v != "" {
-		assumeRole.WebIdentityTokenFile = v
-	}
-
-	return &assumeRole
+	return endpoints
 }
 
-func expandProviderDefaultTags(l []interface{}) *tftags.DefaultConfig {
-	if len(l) == 0 || l[0] == nil {
+func expandStringList(ctx context.Context, list types.List, diags *diag.Diagnostics) []string {
+	if list.IsNull() || list.IsUnknown() {
 		return nil
 	}
 
-	defaultConfig := &tftags.DefaultConfig{}
-	m := l[0].(map[string]interface{})
+	var v []string
+	diags.Append(list.ElementsAs(ctx, &v, false)...)
 
-	if v, ok := m["tags"].(map[string]interface{}); ok {
-		defaultConfig.Tags = tftags.New(v)
-	}
-	return defaultConfig
-}
-
-func expandProviderIgnoreTags(l []interface{}) *tftags.IgnoreConfig {
-	if len(l) == 0 || l[0] == nil {
-		return nil
-	}
-
-	ignoreConfig := &tftags.IgnoreConfig{}
-	m := l[0].(map[string]interface{})
-
-	if v, ok := m["keys"].(*schema.Set); ok {
-		ignoreConfig.Keys = tftags.New(v.List())
-	}
-
-	if v, ok := m["key_prefixes"].(*schema.Set); ok {
-		ignoreConfig.KeyPrefixes = tftags.New(v.List())
-	}
-
-	return ignoreConfig
-}
-
-func expandEndpoints(endpointsSetList []interface{}, out map[string]string) error {
-	for _, endpointsSetI := range endpointsSetList {
-		endpoints := endpointsSetI.(map[string]interface{})
-
-		for _, hclKey := range names.Aliases() {
-			var serviceKey string
-			var err error
-			if serviceKey, err = names.ProviderPackageForAlias(hclKey); err != nil {
-				return fmt.Errorf("failed to assign endpoint (%s): %w", hclKey, err)
-			}
-
-			if out[serviceKey] == "" && endpoints[hclKey].(string) != "" {
-				out[serviceKey] = endpoints[hclKey].(string)
-			}
-		}
-	}
-
-	for _, service := range names.ProviderPackages() {
-		if out[service] != "" {
-			continue
-		}
-
-		envvar := names.EnvVar(service)
-		if envvar != "" {
-			if v := os.Getenv(envvar); v != "" {
-				out[service] = v
-				continue
-			}
-		}
-		if envvarDeprecated := names.DeprecatedEnvVar(service); envvarDeprecated != "" {
-			if v := os.Getenv(envvarDeprecated); v != "" {
-				log.Printf("[WARN] The environment variable %q is deprecated. Use %q instead.", envvarDeprecated, envvar)
-				out[service] = v
-			}
-		}
-	}
-
-	return nil
+	return v
 }

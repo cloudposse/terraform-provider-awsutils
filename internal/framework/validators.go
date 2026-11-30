@@ -8,6 +8,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+
+	"github.com/cloudposse/terraform-provider-awsutils/internal/conns"
 )
 
 type stringValidator struct {
@@ -73,6 +75,32 @@ func ValidNullableBool() validator.String {
 			}
 			if _, err := strconv.ParseBool(s); err != nil {
 				return fmt.Errorf("%q is not a boolean", s)
+			}
+			return nil
+		},
+	}
+}
+
+// ValidAccountID validates that a string is an AWS account ID.
+func ValidAccountID() validator.String {
+	return stringValidator{
+		description: "value must be a 12-digit AWS account ID",
+		validate: func(s string) error {
+			if !conns.IsAccountID(s) {
+				return fmt.Errorf("%q is not a 12-digit AWS account ID", s)
+			}
+			return nil
+		},
+	}
+}
+
+// ValidRegion validates that a string has the form of an AWS Region name.
+func ValidRegion() validator.String {
+	return stringValidator{
+		description: "value must be an AWS Region name",
+		validate: func(s string) error {
+			if !conns.IsRegion(s) {
+				return fmt.Errorf("%q is not an AWS Region name", s)
 			}
 			return nil
 		},

@@ -18,7 +18,10 @@ import (
 
 const noDefaultVPC = "no-default-vpc-found"
 
-var _ resource.ResourceWithConfigure = (*defaultVPCDeletionResource)(nil)
+var (
+	_ resource.ResourceWithConfigure  = (*defaultVPCDeletionResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*defaultVPCDeletionResource)(nil)
+)
 
 // NewDefaultVPCDeletionResource returns the awsutils_default_vpc_deletion resource.
 func NewDefaultVPCDeletionResource() resource.Resource {
@@ -30,6 +33,8 @@ type defaultVPCDeletionResource struct {
 }
 
 type defaultVPCDeletionModel struct {
+	framework.ScopeModel
+
 	ID types.String `tfsdk:"id"`
 }
 
@@ -41,7 +46,7 @@ func (r *defaultVPCDeletionResource) Schema(_ context.Context, _ resource.Schema
 	response.Schema = schema.Schema{
 		Version: 1,
 		Description: `Deletes the default VPC along with the child resources of the VPC including Subnets, Route Tables, NACLs and Internet
-Gateways in the configured region.
+Gateways in a Region.
 
 Best-practices call for not using the default VPC, but rather, creating a new set of VPCs as necessary. AWS Security
 Hub will flag the default VPCs as non-compliant if they aren't configured with best-practices. Rather than jumping
@@ -51,9 +56,9 @@ Terraform Provider, so this resource is necessary.
 Please note that applying this resource is destructive and nonreversible. This resource is unusual as it will
 **DELETE** infrastructure when ` + "`terraform apply`" + ` is run rather than creating it. This is a permanent
 deletion and nothing will be restored when ` + "`terraform destroy`" + ` is run.`,
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"id": framework.IDAttribute("The ID of the VPC that was deleted."),
-		},
+		}),
 	}
 }
 
@@ -64,7 +69,10 @@ func (r *defaultVPCDeletionResource) Create(ctx context.Context, request resourc
 		return
 	}
 
-	conn := r.Meta().EC2Client(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().EC2Client)
+	if !ok {
+		return
+	}
 
 	vpc, err := findDefaultVPC(ctx, conn)
 	if err != nil {
@@ -104,7 +112,12 @@ func (r *defaultVPCDeletionResource) Read(ctx context.Context, request resource.
 		return
 	}
 
-	vpc, err := findDefaultVPC(ctx, r.Meta().EC2Client(ctx))
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().EC2Client)
+	if !ok {
+		return
+	}
+
+	vpc, err := findDefaultVPC(ctx, conn)
 	if err != nil {
 		response.Diagnostics.AddError("Reading default EC2 VPC", err.Error())
 		return
@@ -120,11 +133,16 @@ func (r *defaultVPCDeletionResource) Read(ctx context.Context, request resource.
 	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
 }
 
-// Update is never called: every argument requires replacement.
+// Update only records the Region and account in a state written before these arguments existed:
+// a change of either replaces the resource.
 func (r *defaultVPCDeletionResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
 	var data defaultVPCDeletionModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &data)...)
 	if response.Diagnostics.HasError() {
+		return
+	}
+
+	if _, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().EC2Client); !ok {
 		return
 	}
 

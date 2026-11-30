@@ -25,7 +25,10 @@ const (
 	errMessageNotAssociated = "specified account is not associated with your account"
 )
 
-var _ resource.ResourceWithConfigure = (*organizationSettingsResource)(nil)
+var (
+	_ resource.ResourceWithConfigure  = (*organizationSettingsResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*organizationSettingsResource)(nil)
+)
 
 // NewOrganizationSettingsResource returns the awsutils_macie2_organization_settings resource.
 func NewOrganizationSettingsResource() resource.Resource {
@@ -37,6 +40,8 @@ type organizationSettingsResource struct {
 }
 
 type organizationSettingsModel struct {
+	framework.ScopeModel
+
 	ID             types.String `tfsdk:"id"`
 	MemberAccounts types.Set    `tfsdk:"member_accounts"`
 }
@@ -53,14 +58,14 @@ func (r *organizationSettingsResource) Schema(_ context.Context, _ resource.Sche
 Designating an account as the Macie2 Administrator account in an AWS Organization can optionally enable all
 newly created accounts and accounts that join the organization after the setting is enabled, however, it does not
 enable existing accounts. Use this resource to enable a list of existing accounts.`,
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"id": framework.IDAttribute("The ID of this resource."),
 			"member_accounts": schema.SetAttribute{
 				Description: "A list of AWS Organization member accounts to associate with the Macie2 Administrator account.",
 				ElementType: types.StringType,
 				Required:    true,
 			},
-		},
+		}),
 	}
 }
 
@@ -76,7 +81,12 @@ func (r *organizationSettingsResource) Create(ctx context.Context, request resou
 		return
 	}
 
-	if err := addMembers(ctx, r.Meta().Macie2Client(ctx), accounts); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().Macie2Client)
+	if !ok {
+		return
+	}
+
+	if err := addMembers(ctx, conn, accounts); err != nil {
 		response.Diagnostics.AddError("Adding Macie organization members", err.Error())
 		return
 	}
@@ -92,7 +102,12 @@ func (r *organizationSettingsResource) Read(ctx context.Context, request resourc
 		return
 	}
 
-	accounts, err := findMembers(ctx, r.Meta().Macie2Client(ctx))
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().Macie2Client)
+	if !ok {
+		return
+	}
+
+	accounts, err := findMembers(ctx, conn)
 	if err != nil {
 		response.Diagnostics.AddError("Reading Macie organization members", err.Error())
 		return
@@ -114,7 +129,10 @@ func (r *organizationSettingsResource) Update(ctx context.Context, request resou
 		return
 	}
 
-	conn := r.Meta().Macie2Client(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &plan.ScopeModel, &response.Diagnostics, r.Meta().Macie2Client)
+	if !ok {
+		return
+	}
 
 	current, err := findMembers(ctx, conn)
 	if err != nil {
@@ -146,7 +164,12 @@ func (r *organizationSettingsResource) Delete(ctx context.Context, request resou
 		return
 	}
 
-	if err := removeMembers(ctx, r.Meta().Macie2Client(ctx), accounts); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().Macie2Client)
+	if !ok {
+		return
+	}
+
+	if err := removeMembers(ctx, conn, accounts); err != nil {
 		response.Diagnostics.AddError("Removing Macie organization members", err.Error())
 	}
 }

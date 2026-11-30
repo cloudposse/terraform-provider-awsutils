@@ -48,6 +48,8 @@ type expiringAccessKeyResource struct {
 }
 
 type expiringAccessKeyModel struct {
+	framework.ScopeModel
+
 	CreateDate                 types.String `tfsdk:"create_date"`
 	EncryptedSecret            types.String `tfsdk:"encrypted_secret"`
 	EncryptedSESSMTPPasswordV4 types.String `tfsdk:"encrypted_ses_smtp_password_v4"`
@@ -80,7 +82,7 @@ func (r *expiringAccessKeyResource) Schema(_ context.Context, _ resource.SchemaR
 
 	response.Schema = schema.Schema{
 		Description: "Provides an IAM access key that expires after max_age seconds. This is a set of credentials that allow API requests to be made as an IAM user.",
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"create_date":                    computed("Date and time in RFC3339 format that the access key was created.", false),
 			"encrypted_secret":               computed("Encrypted secret, base64 encoded, if `pgp_key` was specified.", false),
 			"encrypted_ses_smtp_password_v4": computed("Encrypted SES SMTP password, base64 encoded, if `pgp_key` was specified.", false),
@@ -121,12 +123,17 @@ func (r *expiringAccessKeyResource) Schema(_ context.Context, _ resource.SchemaR
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
-		},
+		}),
 	}
 }
 
-// ModifyPlan replaces an access key that is past its expiration date.
+// ModifyPlan plans the Region and account, and replaces an access key that is past its expiration date.
 func (r *expiringAccessKeyResource) ModifyPlan(ctx context.Context, request resource.ModifyPlanRequest, response *resource.ModifyPlanResponse) {
+	r.ResourceWithConfigure.ModifyPlan(ctx, request, response)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
 	if request.State.Raw.IsNull() || request.Plan.Raw.IsNull() {
 		return
 	}
@@ -166,7 +173,11 @@ func (r *expiringAccessKeyResource) Create(ctx context.Context, request resource
 		}
 	}
 
-	conn := r.Meta().IAMClient(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
 	user := data.User.ValueString()
 
 	output, err := conn.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(user)})
@@ -205,7 +216,7 @@ func (r *expiringAccessKeyResource) finishCreate(ctx context.Context, conn *iam.
 
 	secret := aws.ToString(key.SecretAccessKey)
 
-	password, err := sesSMTPPasswordV4(secret, r.Meta().Region())
+	password, err := sesSMTPPasswordV4(secret, data.Region.ValueString())
 	if err != nil {
 		return fmt.Errorf("getting SES SigV4 SMTP password from secret access key: %w", err)
 	}
@@ -244,7 +255,12 @@ func (r *expiringAccessKeyResource) Read(ctx context.Context, request resource.R
 		return
 	}
 
-	key, err := findAccessKey(ctx, r.Meta().IAMClient(ctx), data.User.ValueString(), data.ID.ValueString())
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	key, err := findAccessKey(ctx, conn, data.User.ValueString(), data.ID.ValueString())
 	if err != nil {
 		response.Diagnostics.AddError("Reading IAM access key", fmt.Sprintf("reading IAM access key (%s): %s", data.ID.ValueString(), err))
 		return
@@ -275,10 +291,16 @@ func (r *expiringAccessKeyResource) Update(ctx context.Context, request resource
 		return
 	}
 
+	// A change of Region or account replaces the access key, so the state has where it is.
+	conn, ok := framework.Client(ctx, r.Meta(), &state.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
 	// Only the status changes in place. Everything else keeps its value from the state.
 	if !plan.Status.Equal(state.Status) {
 		state.Status = plan.Status
-		if err := updateStatus(ctx, r.Meta().IAMClient(ctx), &state); err != nil {
+		if err := updateStatus(ctx, conn, &state); err != nil {
 			response.Diagnostics.AddError("Updating IAM access key", fmt.Sprintf("updating IAM access key (%s): %s", state.ID.ValueString(), err))
 			return
 		}
@@ -294,7 +316,12 @@ func (r *expiringAccessKeyResource) Delete(ctx context.Context, request resource
 		return
 	}
 
-	_, err := r.Meta().IAMClient(ctx).DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	_, err := conn.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{
 		AccessKeyId: data.ID.ValueStringPointer(),
 		UserName:    data.User.ValueStringPointer(),
 	})
@@ -303,24 +330,34 @@ func (r *expiringAccessKeyResource) Delete(ctx context.Context, request resource
 	}
 }
 
-// ImportState imports an access key by its ID.
+// ImportState imports an access key by its ID, optionally followed by "@<account ID>" and "@<region>".
 //
 // ListAccessKeys requires the user name when called with credentials that are not the user's own,
 // so the user is looked up with GetAccessKeyLastUsed.
 func (r *expiringAccessKeyResource) ImportState(ctx context.Context, request resource.ImportStateRequest, response *resource.ImportStateResponse) {
-	output, err := r.Meta().IAMClient(ctx).GetAccessKeyLastUsed(ctx, &iam.GetAccessKeyLastUsedInput{
-		AccessKeyId: aws.String(request.ID),
-	})
-	if err != nil {
-		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): %s", request.ID, err))
-		return
-	}
-	if output.UserName == nil {
-		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): empty response", request.ID))
+	id, scope := framework.ImportScope(ctx, request, response)
+	if response.Diagnostics.HasError() {
 		return
 	}
 
-	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("id"), request.ID)...)
+	conn, ok := framework.Client(ctx, r.Meta(), &scope, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	output, err := conn.GetAccessKeyLastUsed(ctx, &iam.GetAccessKeyLastUsedInput{
+		AccessKeyId: aws.String(id),
+	})
+	if err != nil {
+		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): %s", id, err))
+		return
+	}
+	if output.UserName == nil {
+		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): empty response", id))
+		return
+	}
+
+	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("id"), id)...)
 	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("user"), aws.ToString(output.UserName))...)
 }
 

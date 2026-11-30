@@ -19,7 +19,10 @@ import (
 	"github.com/cloudposse/terraform-provider-awsutils/internal/framework"
 )
 
-var _ resource.ResourceWithConfigure = (*controlDisablementResource)(nil)
+var (
+	_ resource.ResourceWithConfigure  = (*controlDisablementResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*controlDisablementResource)(nil)
+)
 
 // NewControlDisablementResource returns the awsutils_security_hub_control_disablement resource.
 func NewControlDisablementResource() resource.Resource {
@@ -31,6 +34,8 @@ type controlDisablementResource struct {
 }
 
 type controlDisablementModel struct {
+	framework.ScopeModel
+
 	ControlARN types.String `tfsdk:"control_arn"`
 	ID         types.String `tfsdk:"id"`
 	Reason     types.String `tfsdk:"reason"`
@@ -43,14 +48,14 @@ func (r *controlDisablementResource) Metadata(_ context.Context, _ resource.Meta
 func (r *controlDisablementResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
 		Version: 1,
-		Description: `Disables a Security Hub control in the configured region.
+		Description: `Disables a Security Hub control in a Region.
 
 It can be useful to turn off security checks for controls that are not relevant to your environment. For example, you
 might use a single Amazon S3 bucket to log your CloudTrail logs. If so, you can turn off controls related to CloudTrail
 logging in all accounts and Regions except for the account and Region where the centralized S3 bucket is located.
 Disabling irrelevant controls reduces the number of irrelevant findings. It also removes the failed check from the
 readiness score for the associated standard.`,
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"control_arn": schema.StringAttribute{
 				Description: "The ARN of the Security Hub Standards Control to disable.",
 				Required:    true,
@@ -65,7 +70,7 @@ readiness score for the associated standard.`,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 			},
-		},
+		}),
 	}
 }
 
@@ -76,7 +81,12 @@ func (r *controlDisablementResource) Create(ctx context.Context, request resourc
 		return
 	}
 
-	if err := disableControl(ctx, r.Meta().SecurityHubClient(ctx), &data); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
+
+	if err := disableControl(ctx, conn, &data); err != nil {
 		response.Diagnostics.AddError("Disabling Security Hub control", err.Error())
 		return
 	}
@@ -92,9 +102,14 @@ func (r *controlDisablementResource) Read(ctx context.Context, request resource.
 		return
 	}
 
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
+
 	controlARN := data.ControlARN.ValueString()
 
-	control, err := findControl(ctx, r.Meta().SecurityHubClient(ctx), controlARN)
+	control, err := findControl(ctx, conn, controlARN)
 	if err != nil {
 		response.Diagnostics.AddError("Reading Security Hub control", fmt.Sprintf("reading Security Hub control (%s): %s", controlARN, err))
 		return
@@ -117,7 +132,12 @@ func (r *controlDisablementResource) Update(ctx context.Context, request resourc
 		return
 	}
 
-	if err := disableControl(ctx, r.Meta().SecurityHubClient(ctx), &data); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
+
+	if err := disableControl(ctx, conn, &data); err != nil {
 		response.Diagnostics.AddError("Disabling Security Hub control", err.Error())
 		return
 	}
@@ -132,9 +152,14 @@ func (r *controlDisablementResource) Delete(ctx context.Context, request resourc
 		return
 	}
 
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
+
 	controlARN := data.ControlARN.ValueString()
 
-	if _, err := r.Meta().SecurityHubClient(ctx).UpdateStandardsControl(ctx, &securityhub.UpdateStandardsControlInput{
+	if _, err := conn.UpdateStandardsControl(ctx, &securityhub.UpdateStandardsControlInput{
 		ControlStatus:       securityhubtypes.ControlStatusEnabled,
 		StandardsControlArn: aws.String(controlARN),
 	}); err != nil {

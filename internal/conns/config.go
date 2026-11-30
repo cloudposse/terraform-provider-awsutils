@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	awsbase "github.com/hashicorp/aws-sdk-go-base/v2"
 	"github.com/hashicorp/aws-sdk-go-base/v2/endpoints"
@@ -42,6 +43,7 @@ func Services() []string {
 // Config is the provider configuration.
 type Config struct {
 	AccessKey                      string
+	AccountRoles                   []AccountRole
 	AllowedAccountIDs              []string
 	AssumeRole                     []awsbase.AssumeRole
 	AssumeRoleWithWebIdentity      *awsbase.AssumeRoleWithWebIdentity
@@ -156,14 +158,23 @@ func (c *Config) Client(ctx context.Context) (*AWSClient, diag.Diagnostics) {
 		return nil, diags
 	}
 
+	roles, err := accountRoles(c.AccountRoles)
+	if err != nil {
+		diags.AddError("Invalid assume_role_in_account configuration", err.Error())
+		return nil, diags
+	}
+
 	client := &AWSClient{
-		accountID:     accountID,
-		awsConfig:     &cfg,
-		awsbaseConfig: &awsbaseConfig,
-		clients:       make(map[string]any),
-		endpoints:     c.Endpoints,
-		region:        cfg.Region,
-		stsRegion:     c.STSRegion,
+		accountConfigs:       make(map[string]*aws.Config),
+		accountID:            accountID,
+		accountRoles:         roles,
+		awsConfig:            &cfg,
+		awsbaseConfig:        &awsbaseConfig,
+		clients:              make(map[string]any),
+		endpoints:            c.Endpoints,
+		region:               cfg.Region,
+		skipRegionValidation: c.SkipRegionValidation,
+		stsRegion:            c.STSRegion,
 	}
 
 	partitions := endpoints.DefaultPartitions()

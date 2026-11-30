@@ -19,7 +19,10 @@ import (
 // The Security Hub API accepts at most this many accounts per request.
 const membersPerRequest = 50
 
-var _ resource.ResourceWithConfigure = (*organizationSettingsResource)(nil)
+var (
+	_ resource.ResourceWithConfigure  = (*organizationSettingsResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*organizationSettingsResource)(nil)
+)
 
 // NewOrganizationSettingsResource returns the awsutils_security_hub_organization_settings resource.
 func NewOrganizationSettingsResource() resource.Resource {
@@ -31,6 +34,8 @@ type organizationSettingsResource struct {
 }
 
 type organizationSettingsModel struct {
+	framework.ScopeModel
+
 	AutoEnableNewAccounts types.Bool   `tfsdk:"auto_enable_new_accounts"`
 	ID                    types.String `tfsdk:"id"`
 	MemberAccounts        types.Set    `tfsdk:"member_accounts"`
@@ -48,7 +53,7 @@ func (r *organizationSettingsResource) Schema(_ context.Context, _ resource.Sche
 Designating an account as the Security Hub Administrator account in an AWS Organization can optionally enable all
 newly created accounts and accounts that join the organization after the setting is enabled, however it does not
 enable existing accounts. Use this resource to enable a list of existing accounts`,
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"auto_enable_new_accounts": schema.BoolAttribute{
 				Description: "A flag to indicate if the automatic enablement setting, should be enabled. If enabled, Security Hub begins to enable new accounts as they are added to the organization",
 				Optional:    true,
@@ -61,7 +66,7 @@ enable existing accounts. Use this resource to enable a list of existing account
 				ElementType: types.StringType,
 				Required:    true,
 			},
-		},
+		}),
 	}
 }
 
@@ -77,7 +82,10 @@ func (r *organizationSettingsResource) Create(ctx context.Context, request resou
 		return
 	}
 
-	conn := r.Meta().SecurityHubClient(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
 
 	if err := addMembers(ctx, conn, accounts); err != nil {
 		response.Diagnostics.AddError("Adding Security Hub organization members", err.Error())
@@ -99,7 +107,12 @@ func (r *organizationSettingsResource) Read(ctx context.Context, request resourc
 		return
 	}
 
-	output, err := r.Meta().SecurityHubClient(ctx).DescribeOrganizationConfiguration(ctx, &securityhub.DescribeOrganizationConfigurationInput{})
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
+
+	output, err := conn.DescribeOrganizationConfiguration(ctx, &securityhub.DescribeOrganizationConfigurationInput{})
 	if err != nil {
 		response.Diagnostics.AddError("Reading Security Hub organization configuration", err.Error())
 		return
@@ -123,7 +136,10 @@ func (r *organizationSettingsResource) Update(ctx context.Context, request resou
 		return
 	}
 
-	conn := r.Meta().SecurityHubClient(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &plan.ScopeModel, &response.Diagnostics, r.Meta().SecurityHubClient)
+	if !ok {
+		return
+	}
 
 	if !plan.AutoEnableNewAccounts.Equal(state.AutoEnableNewAccounts) {
 		if err := updateAutoEnable(ctx, conn, plan.AutoEnableNewAccounts.ValueBool()); err != nil {

@@ -17,16 +17,23 @@ import (
 
 // AWSClient is the configured provider: its identity and its API clients.
 type AWSClient struct {
-	accountID     string
-	awsConfig     *aws.Config
-	awsbaseConfig *awsbase.Config
-	endpoints     map[string]string
-	partition     endpoints.Partition
-	region        string
-	stsRegion     string
+	accountID            string
+	accountRoles         map[string]*AccountRole
+	awsConfig            *aws.Config
+	awsbaseConfig        *awsbase.Config
+	endpoints            map[string]string
+	partition            endpoints.Partition
+	region               string
+	skipRegionValidation bool
+	stsRegion            string
 
+	// lock guards clients, which is keyed by service, Region and account.
 	lock    sync.Mutex
 	clients map[string]any
+
+	// accountLock guards accountConfigs, which is keyed by account.
+	accountLock    sync.Mutex
+	accountConfigs map[string]*aws.Config
 }
 
 // AccountID returns the AWS account of the provider's credentials.
@@ -45,19 +52,36 @@ func (c *AWSClient) Region() string {
 	return c.region
 }
 
-// client returns the cached API client of a service, creating it on first use.
-func client[T any](c *AWSClient, service string, newClient func(cfg aws.Config) T) T {
+// client returns the cached API client of a service in a scope, creating it on first use.
+func client[T any](ctx context.Context, c *AWSClient, service string, scope Scope, newClient func(cfg aws.Config) T) (T, error) {
+	var zero T
+
+	scope = c.Scope(scope.Region, scope.Account)
+	if err := c.ValidateScope(scope); err != nil {
+		return zero, err
+	}
+
+	cfg, accountKey, err := c.effectiveConfig(ctx, scope.Account)
+	if err != nil {
+		return zero, err
+	}
+
+	key := service + "|" + scope.Region + "|" + accountKey
+
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if v, ok := c.clients[service]; ok {
-		return v.(T)
+	if v, ok := c.clients[key]; ok {
+		return v.(T), nil
 	}
 
-	v := newClient(c.awsConfig.Copy())
-	c.clients[service] = v
+	regional := cfg.Copy()
+	regional.Region = scope.Region
 
-	return v
+	v := newClient(regional)
+	c.clients[key] = v
+
+	return v, nil
 }
 
 // endpoint returns the custom endpoint configured for a service, if any.
@@ -68,59 +92,62 @@ func (c *AWSClient) endpoint(service string) *string {
 	return nil
 }
 
-// EC2Client returns the Amazon EC2 client.
-func (c *AWSClient) EC2Client(_ context.Context) *ec2.Client {
-	return client(c, EC2, func(cfg aws.Config) *ec2.Client {
+// EC2Client returns the Amazon EC2 client of a scope.
+func (c *AWSClient) EC2Client(ctx context.Context, scope Scope) (*ec2.Client, error) {
+	return client(ctx, c, EC2, scope, func(cfg aws.Config) *ec2.Client {
 		return ec2.NewFromConfig(cfg, func(o *ec2.Options) {
 			o.BaseEndpoint = c.endpoint(EC2)
 		})
 	})
 }
 
-// GuardDutyClient returns the Amazon GuardDuty client.
-func (c *AWSClient) GuardDutyClient(_ context.Context) *guardduty.Client {
-	return client(c, GuardDuty, func(cfg aws.Config) *guardduty.Client {
+// GuardDutyClient returns the Amazon GuardDuty client of a scope.
+func (c *AWSClient) GuardDutyClient(ctx context.Context, scope Scope) (*guardduty.Client, error) {
+	return client(ctx, c, GuardDuty, scope, func(cfg aws.Config) *guardduty.Client {
 		return guardduty.NewFromConfig(cfg, func(o *guardduty.Options) {
 			o.BaseEndpoint = c.endpoint(GuardDuty)
 		})
 	})
 }
 
-// IAMClient returns the AWS IAM client.
-func (c *AWSClient) IAMClient(_ context.Context) *iam.Client {
-	return client(c, IAM, func(cfg aws.Config) *iam.Client {
+// IAMClient returns the AWS IAM client of a scope.
+func (c *AWSClient) IAMClient(ctx context.Context, scope Scope) (*iam.Client, error) {
+	return client(ctx, c, IAM, scope, func(cfg aws.Config) *iam.Client {
 		return iam.NewFromConfig(cfg, func(o *iam.Options) {
 			o.BaseEndpoint = c.endpoint(IAM)
 		})
 	})
 }
 
-// Macie2Client returns the Amazon Macie client.
-func (c *AWSClient) Macie2Client(_ context.Context) *macie2.Client {
-	return client(c, Macie2, func(cfg aws.Config) *macie2.Client {
+// Macie2Client returns the Amazon Macie client of a scope.
+func (c *AWSClient) Macie2Client(ctx context.Context, scope Scope) (*macie2.Client, error) {
+	return client(ctx, c, Macie2, scope, func(cfg aws.Config) *macie2.Client {
 		return macie2.NewFromConfig(cfg, func(o *macie2.Options) {
 			o.BaseEndpoint = c.endpoint(Macie2)
 		})
 	})
 }
 
-// SecurityHubClient returns the AWS Security Hub client.
-func (c *AWSClient) SecurityHubClient(_ context.Context) *securityhub.Client {
-	return client(c, SecurityHub, func(cfg aws.Config) *securityhub.Client {
+// SecurityHubClient returns the AWS Security Hub client of a scope.
+func (c *AWSClient) SecurityHubClient(ctx context.Context, scope Scope) (*securityhub.Client, error) {
+	return client(ctx, c, SecurityHub, scope, func(cfg aws.Config) *securityhub.Client {
 		return securityhub.NewFromConfig(cfg, func(o *securityhub.Options) {
 			o.BaseEndpoint = c.endpoint(SecurityHub)
 		})
 	})
 }
 
-// STSClient returns the AWS STS client. It honors the provider's sts_region.
-func (c *AWSClient) STSClient(_ context.Context) *sts.Client {
-	return client(c, STS, func(cfg aws.Config) *sts.Client {
-		return sts.NewFromConfig(cfg, func(o *sts.Options) {
-			o.BaseEndpoint = c.endpoint(STS)
-			if c.stsRegion != "" {
-				o.Region = c.stsRegion
-			}
-		})
+// STSClient returns the AWS STS client of a scope.
+// In the provider's own Region it honors the provider's sts_region.
+func (c *AWSClient) STSClient(ctx context.Context, scope Scope) (*sts.Client, error) {
+	return client(ctx, c, STS, scope, c.newSTSClient)
+}
+
+func (c *AWSClient) newSTSClient(cfg aws.Config) *sts.Client {
+	return sts.NewFromConfig(cfg, func(o *sts.Options) {
+		o.BaseEndpoint = c.endpoint(STS)
+		if c.stsRegion != "" && cfg.Region == c.region {
+			o.Region = c.stsRegion
+		}
 	})
 }

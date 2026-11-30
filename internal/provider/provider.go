@@ -270,6 +270,57 @@ func (p *awsutilsProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 					},
 				},
 			},
+			"assume_role_in_account": schema.ListNestedBlock{
+				Description: "Configuration of the IAM role to assume, from the provider's own credentials, for resources that set `account` to another AWS account. " +
+					"A block applies to the accounts in `account_ids`. At most one block may omit `account_ids`: it applies to every other account.",
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"account_ids": schema.SetAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+							Description: "AWS account IDs the block applies to. If omitted, the block applies to every account that no other block names.",
+							Validators: []validator.Set{
+								setvalidator.SizeAtLeast(1),
+								setvalidator.ValueStringsAre(framework.ValidAccountID()),
+							},
+						},
+						"duration": schema.StringAttribute{
+							Optional:    true,
+							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+							Validators: []validator.String{
+								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
+							},
+						},
+						"external_id": externalIDAttribute(),
+						"policy":      policyAttribute(),
+						"policy_arns": policyARNsAttribute(),
+						"role_name": schema.StringAttribute{
+							Required:    true,
+							Description: "Name of the IAM role to assume in the account, with its path if it has one. The role ARN is built from the account of the resource and this name.",
+							Validators: []validator.String{
+								stringvalidator.LengthBetween(1, 576),
+								stringvalidator.RegexMatches(regexp.MustCompile(`^[\w+=,.@/\-]+$`), "must be an IAM role name, optionally with a path, not an ARN"),
+							},
+						},
+						"session_name": sessionNameAttribute(),
+						"source_identity": schema.StringAttribute{
+							Optional:    true,
+							Description: "Source identity specified by the principal assuming the role.",
+							Validators:  sessionNameValidators(),
+						},
+						"tags": schema.MapAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+							Description: "Assume role session tags.",
+						},
+						"transitive_tag_keys": schema.SetAttribute{
+							ElementType: types.StringType,
+							Optional:    true,
+							Description: "Assume role session tag keys to pass to any subsequent sessions.",
+						},
+					},
+				},
+			},
 			"assume_role_with_web_identity": schema.ListNestedBlock{
 				Description: "Configuration of an IAM role to assume with a web identity token before making API calls.",
 				Validators: []validator.List{
@@ -416,6 +467,7 @@ type providerModel struct {
 	AccessKey                      types.String                     `tfsdk:"access_key"`
 	AllowedAccountIDs              types.Set                        `tfsdk:"allowed_account_ids"`
 	AssumeRole                     []assumeRoleModel                `tfsdk:"assume_role"`
+	AssumeRoleInAccount            []assumeRoleInAccountModel       `tfsdk:"assume_role_in_account"`
 	AssumeRoleWithWebIdentity      []assumeRoleWithWebIdentityModel `tfsdk:"assume_role_with_web_identity"`
 	CustomCABundle                 types.String                     `tfsdk:"custom_ca_bundle"`
 	DefaultTags                    types.List                       `tfsdk:"default_tags"`
@@ -453,6 +505,19 @@ type assumeRoleModel struct {
 	Policy            types.String `tfsdk:"policy"`
 	PolicyARNs        types.Set    `tfsdk:"policy_arns"`
 	RoleARN           types.String `tfsdk:"role_arn"`
+	SessionName       types.String `tfsdk:"session_name"`
+	SourceIdentity    types.String `tfsdk:"source_identity"`
+	Tags              types.Map    `tfsdk:"tags"`
+	TransitiveTagKeys types.Set    `tfsdk:"transitive_tag_keys"`
+}
+
+type assumeRoleInAccountModel struct {
+	AccountIDs        types.Set    `tfsdk:"account_ids"`
+	Duration          types.String `tfsdk:"duration"`
+	ExternalID        types.String `tfsdk:"external_id"`
+	Policy            types.String `tfsdk:"policy"`
+	PolicyARNs        types.Set    `tfsdk:"policy_arns"`
+	RoleName          types.String `tfsdk:"role_name"`
 	SessionName       types.String `tfsdk:"session_name"`
 	SourceIdentity    types.String `tfsdk:"source_identity"`
 	Tags              types.Map    `tfsdk:"tags"`
@@ -544,6 +609,10 @@ func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnost
 		}
 	}
 
+	for i := range data.AssumeRoleInAccount {
+		config.AccountRoles = append(config.AccountRoles, expandAssumeRoleInAccount(ctx, &data.AssumeRoleInAccount[i], diags))
+	}
+
 	if len(data.AssumeRoleWithWebIdentity) > 0 {
 		config.AssumeRoleWithWebIdentity = expandAssumeRoleWithWebIdentity(ctx, &data.AssumeRoleWithWebIdentity[0], diags)
 	}
@@ -574,6 +643,25 @@ func expandAssumeRole(ctx context.Context, data *assumeRoleModel, diags *diag.Di
 	}
 
 	return assumeRole
+}
+
+func expandAssumeRoleInAccount(ctx context.Context, data *assumeRoleInAccountModel, diags *diag.Diagnostics) conns.AccountRole {
+	role := conns.AccountRole{
+		AccountIDs: framework.ExpandStringSet(ctx, data.AccountIDs, diags),
+		RoleName:   data.RoleName.ValueString(),
+	}
+	role.AssumeRole = expandAssumeRole(ctx, &assumeRoleModel{
+		Duration:          data.Duration,
+		ExternalID:        data.ExternalID,
+		Policy:            data.Policy,
+		PolicyARNs:        data.PolicyARNs,
+		SessionName:       data.SessionName,
+		SourceIdentity:    data.SourceIdentity,
+		Tags:              data.Tags,
+		TransitiveTagKeys: data.TransitiveTagKeys,
+	}, diags)
+
+	return role
 }
 
 func expandAssumeRoleWithWebIdentity(ctx context.Context, data *assumeRoleWithWebIdentityModel, diags *diag.Diagnostics) *awsbase.AssumeRoleWithWebIdentity {

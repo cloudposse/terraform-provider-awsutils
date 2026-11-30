@@ -24,6 +24,8 @@ type clientVPNExportClientConfigDataSource struct {
 }
 
 type clientVPNExportClientConfigModel struct {
+	framework.ScopeModel
+
 	ClientConfiguration types.String `tfsdk:"client_configuration"`
 	ID                  types.String `tfsdk:"id"`
 }
@@ -35,7 +37,7 @@ func (d *clientVPNExportClientConfigDataSource) Metadata(_ context.Context, _ da
 func (d *clientVPNExportClientConfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, response *datasource.SchemaResponse) {
 	response.Schema = schema.Schema{
 		Description: "Passthru for configuring and executing `aws ec2 export-client-vpn-client-configuration`",
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.DataSourceWithScope(map[string]schema.Attribute{
 			"client_configuration": schema.StringAttribute{
 				Description: "Output from 'export-client-vpn-client-configuration' call",
 				Computed:    true,
@@ -44,7 +46,7 @@ func (d *clientVPNExportClientConfigDataSource) Schema(_ context.Context, _ data
 				Description: "The ID of the VPN endpoint to export the config for.",
 				Required:    true,
 			},
-		},
+		}),
 	}
 }
 
@@ -55,7 +57,12 @@ func (d *clientVPNExportClientConfigDataSource) Read(ctx context.Context, reques
 		return
 	}
 
-	output, err := d.Meta().EC2Client(ctx).ExportClientVpnClientConfiguration(ctx, &ec2.ExportClientVpnClientConfigurationInput{
+	conn, ok := framework.Client(ctx, d.Meta(), &data.ScopeModel, &response.Diagnostics, d.Meta().EC2Client)
+	if !ok {
+		return
+	}
+
+	output, err := conn.ExportClientVpnClientConfiguration(ctx, &ec2.ExportClientVpnClientConfigurationInput{
 		ClientVpnEndpointId: data.ID.ValueStringPointer(),
 	})
 	if err != nil {

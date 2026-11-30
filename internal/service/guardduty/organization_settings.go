@@ -28,7 +28,10 @@ const (
 	memberEmail = "notused2join@awsorganization.com"
 )
 
-var _ resource.ResourceWithConfigure = (*organizationSettingsResource)(nil)
+var (
+	_ resource.ResourceWithConfigure  = (*organizationSettingsResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*organizationSettingsResource)(nil)
+)
 
 // NewOrganizationSettingsResource returns the awsutils_guardduty_organization_settings resource.
 func NewOrganizationSettingsResource() resource.Resource {
@@ -40,6 +43,8 @@ type organizationSettingsResource struct {
 }
 
 type organizationSettingsModel struct {
+	framework.ScopeModel
+
 	DetectorID     types.String `tfsdk:"detector_id"`
 	ID             types.String `tfsdk:"id"`
 	MemberAccounts types.Set    `tfsdk:"member_accounts"`
@@ -58,7 +63,7 @@ Designating an account as the GuardDuty Administrator account in an AWS Organiza
 newly created accounts and accounts that join the organization after the setting is enabled, however it does not
 enable existing accounts. Use this resource to enable a list of existing accounts`,
 		DeprecationMessage: "Use the aws_guardduty_organization_configuration resource of the AWS provider with auto_enable_organization_members = \"ALL\" instead.",
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.WithScope(map[string]schema.Attribute{
 			"detector_id": schema.StringAttribute{
 				Description: "The ID of the GuardDuty detector of the GuardDuty Administrator account.",
 				Required:    true,
@@ -75,7 +80,7 @@ enable existing accounts. Use this resource to enable a list of existing account
 				ElementType: types.StringType,
 				Required:    true,
 			},
-		},
+		}),
 	}
 }
 
@@ -91,7 +96,12 @@ func (r *organizationSettingsResource) Create(ctx context.Context, request resou
 		return
 	}
 
-	if err := addMembers(ctx, r.Meta().GuardDutyClient(ctx), data.DetectorID.ValueString(), accounts); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().GuardDutyClient)
+	if !ok {
+		return
+	}
+
+	if err := addMembers(ctx, conn, data.DetectorID.ValueString(), accounts); err != nil {
 		response.Diagnostics.AddError("Adding GuardDuty organization members", err.Error())
 		return
 	}
@@ -100,8 +110,19 @@ func (r *organizationSettingsResource) Create(ctx context.Context, request resou
 	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
 }
 
-// Read keeps the state as it is: the members are not read back.
-func (r *organizationSettingsResource) Read(context.Context, resource.ReadRequest, *resource.ReadResponse) {
+// Read only records the Region and account: the members are not read back.
+func (r *organizationSettingsResource) Read(ctx context.Context, request resource.ReadRequest, response *resource.ReadResponse) {
+	var data organizationSettingsModel
+	response.Diagnostics.Append(request.State.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
+	if _, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().GuardDutyClient); !ok {
+		return
+	}
+
+	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
 }
 
 func (r *organizationSettingsResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
@@ -118,7 +139,11 @@ func (r *organizationSettingsResource) Update(ctx context.Context, request resou
 		return
 	}
 
-	conn := r.Meta().GuardDutyClient(ctx)
+	conn, ok := framework.Client(ctx, r.Meta(), &plan.ScopeModel, &response.Diagnostics, r.Meta().GuardDutyClient)
+	if !ok {
+		return
+	}
+
 	detectorID := plan.DetectorID.ValueString()
 
 	if err := addMembers(ctx, conn, detectorID, framework.Difference(planned, current)); err != nil {
@@ -145,7 +170,12 @@ func (r *organizationSettingsResource) Delete(ctx context.Context, request resou
 		return
 	}
 
-	if err := removeMembers(ctx, r.Meta().GuardDutyClient(ctx), data.DetectorID.ValueString(), accounts); err != nil {
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().GuardDutyClient)
+	if !ok {
+		return
+	}
+
+	if err := removeMembers(ctx, conn, data.DetectorID.ValueString(), accounts); err != nil {
 		response.Diagnostics.AddError("Removing GuardDuty organization members", err.Error())
 	}
 }

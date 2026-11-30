@@ -27,6 +27,8 @@ type callerIdentityDataSource struct {
 }
 
 type callerIdentityModel struct {
+	framework.ScopeModel
+
 	AccountID  types.String `tfsdk:"account_id"`
 	ARN        types.String `tfsdk:"arn"`
 	EKSRoleARN types.String `tfsdk:"eks_role_arn"`
@@ -41,7 +43,7 @@ func (d *callerIdentityDataSource) Metadata(_ context.Context, _ datasource.Meta
 func (d *callerIdentityDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, response *datasource.SchemaResponse) {
 	response.Schema = schema.Schema{
 		Description: "Use this data source to get the access to the effective Account ID, User ID, ARN and EKS Role ARN in which Terraform is authorized.",
-		Attributes: map[string]schema.Attribute{
+		Attributes: framework.DataSourceWithScope(map[string]schema.Attribute{
 			"account_id": schema.StringAttribute{
 				Description: "AWS Account ID number of the account that owns or contains the calling entity.",
 				Computed:    true,
@@ -65,7 +67,7 @@ func (d *callerIdentityDataSource) Schema(_ context.Context, _ datasource.Schema
 				Description: "Unique identifier of the calling entity.",
 				Computed:    true,
 			},
-		},
+		}),
 	}
 }
 
@@ -76,7 +78,12 @@ func (d *callerIdentityDataSource) Read(ctx context.Context, request datasource.
 		return
 	}
 
-	output, err := d.Meta().STSClient(ctx).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	conn, ok := framework.Client(ctx, d.Meta(), &data.ScopeModel, &response.Diagnostics, d.Meta().STSClient)
+	if !ok {
+		return
+	}
+
+	output, err := conn.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	if err != nil {
 		response.Diagnostics.AddError("Reading STS caller identity", err.Error())
 		return

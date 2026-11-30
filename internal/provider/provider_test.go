@@ -39,6 +39,10 @@ func isolate(t *testing.T) {
 		"AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
 		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
 		"AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ENDPOINT_URL",
+		"AWS_ENDPOINT_URL_EC2", "AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL_STS",
+		"TF_AWS_EC2_ENDPOINT", "TF_AWS_IAM_ENDPOINT", "TF_AWS_STS_ENDPOINT",
+		"AWS_EC2_ENDPOINT", "AWS_IAM_ENDPOINT", "AWS_STS_ENDPOINT",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 	} {
 		t.Setenv(name, "")
 	}
@@ -620,4 +624,204 @@ resource "awsutils_default_vpc_deletion" "test" {
 			},
 		},
 	})
+}
+
+// What decides the credentials, the account or the endpoint of an operation must be known when the provider is
+// configured. An unknown value must not be read as an omitted one: the plan would then use the provider's own
+// credentials, or the default endpoint.
+func TestProvider_unknownConfiguration(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+
+	const unknown = `
+resource "terraform_data" "unknown" {
+  input = "value"
+}
+`
+	const read = `
+data "awsutils_caller_identity" "test" {
+  account = "222222222222"
+}`
+
+	tests := map[string]struct {
+		extra string
+		want  string
+	}{
+		"assume_role role_arn": {
+			extra: `
+  assume_role {
+    role_arn = terraform_data.unknown.output
+  }
+`,
+			want: `Unknown assume_role configuration`,
+		},
+		"assume_role_in_account role_name": {
+			extra: `
+  assume_role_in_account {
+    role_name = terraform_data.unknown.output
+  }
+`,
+			want: `Unknown assume_role_in_account configuration`,
+		},
+		"assume_role_in_account external_id": {
+			extra: `
+  assume_role_in_account {
+    role_name   = "terraform"
+    external_id = terraform_data.unknown.output
+  }
+`,
+			want: `Unknown assume_role_in_account configuration`,
+		},
+		"assume_role_in_account account_ids element": {
+			extra: `
+  assume_role_in_account {
+    role_name   = "terraform"
+    account_ids = [terraform_data.unknown.output]
+  }
+`,
+			want: `Unknown assume_role_in_account configuration`,
+		},
+		"forbidden_account_ids": {
+			extra: assumeAnyAccount + `
+  forbidden_account_ids = [terraform_data.unknown.output]
+`,
+			want: `Unknown forbidden_account_ids configuration`,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: protoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config:      unknown + providerConfig(aws, test.extra) + read,
+						ExpectError: regexp.MustCompile(test.want),
+					},
+				},
+			})
+		})
+	}
+
+	// The provider did not get as far as using any credentials.
+	for _, action := range []string{"GetCallerIdentity", "AssumeRole"} {
+		if calls := aws.Calls(action); len(calls) != 0 {
+			t.Errorf("%s was called: %v", action, calls)
+		}
+	}
+}
+
+// An endpoint that is not known yet must not be read as the default endpoint.
+func TestProvider_unknownEndpoint(t *testing.T) {
+	isolate(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "terraform_data" "unknown" {
+  input = "http://127.0.0.1:1"
+}
+
+provider "awsutils" {
+  region                      = %q
+  access_key                  = %q
+  secret_key                  = "secret"
+  skip_metadata_api_check     = true
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+
+  endpoints {
+    ec2 = terraform_data.unknown.output
+  }
+}
+
+resource "awsutils_default_vpc_deletion" "test" {}
+`, providerRegion, acctest.ProviderAccessKey),
+				ExpectError: regexp.MustCompile(`Unknown endpoints configuration`),
+			},
+		},
+	})
+}
+
+// The endpoint environment variables that predate AWS_ENDPOINT_URL_<SERVICE> still apply.
+func TestProvider_legacyEndpointEnvironment(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+	aws.AddDefaultVPC(acctest.ProviderAccount, providerRegion)
+	t.Setenv("TF_AWS_STS_ENDPOINT", aws.URL)
+	t.Setenv("AWS_EC2_ENDPOINT", aws.URL)
+	// The TF_AWS_ form wins over the AWS_ form.
+	t.Setenv("AWS_STS_ENDPOINT", "http://127.0.0.1:1")
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// max_retries = 0 keeps the default number of retries.
+				Config: fmt.Sprintf(`
+provider "awsutils" {
+  region                  = %q
+  access_key              = %q
+  secret_key              = "secret"
+  skip_metadata_api_check = true
+  max_retries             = 0
+}
+
+resource "awsutils_default_vpc_deletion" "test" {}
+`, providerRegion, acctest.ProviderAccessKey),
+				Check: func(*terraform.State) error {
+					if aws.HasDefaultVPC(acctest.ProviderAccount, providerRegion) {
+						return fmt.Errorf("the request did not go to the endpoint of AWS_EC2_ENDPOINT")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestProvider_invalidPolicy(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(aws, `
+  assume_role_in_account {
+    role_name = "terraform"
+    policy    = "not json"
+  }
+`) + `data "awsutils_caller_identity" "test" {}`,
+				ExpectError: regexp.MustCompile(`not valid JSON`),
+			},
+		},
+	})
+}
+
+// A PGP key that cannot be used fails before the access key is created.
+func TestExpiringAccessKey_invalidPGPKey(t *testing.T) {
+	isolate(t)
+	aws := acctest.NewMockAWS(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(aws, "") + `
+resource "awsutils_expiring_iam_access_key" "test" {
+  user    = "bob"
+  pgp_key = "bm90IGEgcGdwIGtleQ=="
+}`,
+				ExpectError: regexp.MustCompile(`Invalid PGP key`),
+			},
+		},
+	})
+
+	if calls := aws.Calls("CreateAccessKey"); len(calls) != 0 {
+		t.Errorf("an access key was created: %v", calls)
+	}
 }

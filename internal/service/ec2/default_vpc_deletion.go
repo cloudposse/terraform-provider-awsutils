@@ -97,7 +97,8 @@ func (r *defaultVPCDeletionResource) Create(ctx context.Context, request resourc
 		response.Diagnostics.AddError("Deleting default EC2 VPC", err.Error())
 		return
 	}
-	// Deleted in the meantime, by another resource for the same Region for example: the goal is reached.
+	// Something that is already gone, deleted by another resource for the same Region for example, is not an error
+	// here or in the steps before: the goal is reached.
 	if _, err := conn.DeleteVpc(ctx, &ec2.DeleteVpcInput{VpcId: aws.String(vpcID)}); err != nil && !tfawserr.ErrCodeEquals(err, "InvalidVpcID.NotFound") {
 		response.Diagnostics.AddError("Deleting default EC2 VPC", fmt.Sprintf("deleting EC2 VPC (%s): %s", vpcID, err))
 		return
@@ -193,13 +194,13 @@ func deleteInternetGateways(ctx context.Context, conn *ec2.Client, vpcID string)
 			if _, err := conn.DetachInternetGateway(ctx, &ec2.DetachInternetGatewayInput{
 				InternetGatewayId: gateway.InternetGatewayId,
 				VpcId:             aws.String(vpcID),
-			}); err != nil {
+			}); err != nil && !tfawserr.ErrCodeEquals(err, "Gateway.NotAttached", "InvalidInternetGatewayID.NotFound") {
 				return fmt.Errorf("detaching EC2 Internet Gateway (%s): %w", id, err)
 			}
 
 			if _, err := conn.DeleteInternetGateway(ctx, &ec2.DeleteInternetGatewayInput{
 				InternetGatewayId: gateway.InternetGatewayId,
-			}); err != nil {
+			}); err != nil && !tfawserr.ErrCodeEquals(err, "InvalidInternetGatewayID.NotFound") {
 				return fmt.Errorf("deleting EC2 Internet Gateway (%s): %w", id, err)
 			}
 		}
@@ -222,7 +223,7 @@ func deleteSubnets(ctx context.Context, conn *ec2.Client, vpcID string) error {
 		}
 
 		for _, subnet := range page.Subnets {
-			if _, err := conn.DeleteSubnet(ctx, &ec2.DeleteSubnetInput{SubnetId: subnet.SubnetId}); err != nil {
+			if _, err := conn.DeleteSubnet(ctx, &ec2.DeleteSubnetInput{SubnetId: subnet.SubnetId}); err != nil && !tfawserr.ErrCodeEquals(err, "InvalidSubnetID.NotFound") {
 				return fmt.Errorf("deleting EC2 Subnet (%s): %w", aws.ToString(subnet.SubnetId), err)
 			}
 		}

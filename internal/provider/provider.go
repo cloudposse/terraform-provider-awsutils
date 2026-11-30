@@ -23,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/cloudposse/terraform-provider-awsutils/internal/conns"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/framework"
@@ -544,6 +545,11 @@ type assumeRoleWithWebIdentityModel struct {
 }
 
 func (p *awsutilsProvider) Configure(ctx context.Context, request provider.ConfigureRequest, response *provider.ConfigureResponse) {
+	requireKnown(request.Config.Raw, &response.Diagnostics)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
 	var data providerModel
 	response.Diagnostics.Append(request.Config.Get(ctx, &data)...)
 	if response.Diagnostics.HasError() {
@@ -564,6 +570,39 @@ func (p *awsutilsProvider) Configure(ctx context.Context, request provider.Confi
 
 	response.DataSourceData = client
 	response.ResourceData = client
+}
+
+// mustBeKnown are the arguments that decide which credentials, account and endpoint an operation uses.
+var mustBeKnown = []string{
+	"allowed_account_ids",
+	"assume_role",
+	"assume_role_in_account",
+	"assume_role_with_web_identity",
+	"endpoints",
+	"forbidden_account_ids",
+}
+
+// requireKnown rejects a configuration in which one of mustBeKnown, or anything inside it, is not known yet.
+//
+// During planning Terraform configures the provider with the values it has. Reading an unknown value as an
+// omitted one would plan with other credentials, in another account or against another endpoint than the apply:
+// an unknown role is no role, unknown account_ids are every account, an unknown endpoint is the default one.
+func requireKnown(raw tftypes.Value, diags *diag.Diagnostics) {
+	var attributes map[string]tftypes.Value
+	if err := raw.As(&attributes); err != nil {
+		diags.AddError("Reading provider configuration", err.Error())
+		return
+	}
+
+	for _, name := range mustBeKnown {
+		if v, ok := attributes[name]; ok && !v.IsFullyKnown() {
+			diags.AddAttributeError(
+				path.Root(name),
+				fmt.Sprintf("Unknown %s configuration", name),
+				fmt.Sprintf("Everything in %s must be known when the provider is configured. It cannot depend on a value that is only known after apply.", name),
+			)
+		}
+	}
 }
 
 func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnostics) *conns.Config {
@@ -622,15 +661,6 @@ func expandConfig(ctx context.Context, data *providerModel, diags *diag.Diagnost
 
 	accountRoles := expandBlocks[assumeRoleInAccountModel](ctx, data.AssumeRoleInAccount, diags)
 	for i := range accountRoles {
-		// An unknown value must not be read as an omitted one: without account_ids a block applies to every account.
-		if accountRoles[i].AccountIDs.IsUnknown() || accountRoles[i].RoleName.IsUnknown() {
-			diags.AddAttributeError(
-				path.Root("assume_role_in_account").AtListIndex(i),
-				"Unknown assume_role_in_account configuration",
-				"account_ids and role_name must be known when the provider is configured. They cannot depend on a value that is only known after apply.",
-			)
-			continue
-		}
 		config.AccountRoles = append(config.AccountRoles, expandAssumeRoleInAccount(ctx, &accountRoles[i], diags))
 	}
 
@@ -702,7 +732,7 @@ func expandAssumeRoleWithWebIdentity(ctx context.Context, data *assumeRoleWithWe
 	return assumeRole
 }
 
-// expandBlocks returns the blocks of a list. A list that is not known yet, from a dynamic block for example, has none.
+// expandBlocks returns the blocks of a list.
 func expandBlocks[T any](ctx context.Context, list types.List, diags *diag.Diagnostics) []T {
 	if list.IsNull() || list.IsUnknown() {
 		return nil
@@ -728,16 +758,6 @@ var legacyEndpointEnvVars = map[string][]string{
 func expandEndpoints(ctx context.Context, set types.Set, diags *diag.Diagnostics) map[string]string {
 	endpoints := make(map[string]string)
 
-	// Without the endpoints, requests would go to the default ones: never guess.
-	if set.IsUnknown() {
-		diags.AddAttributeError(
-			path.Root("endpoints"),
-			"Unknown endpoints configuration",
-			"The endpoints blocks must be known when the provider is configured. They cannot depend on a value that is only known after apply.",
-		)
-		return endpoints
-	}
-
 	var blocks []types.Object
 	if !set.IsNull() {
 		diags.Append(set.ElementsAs(ctx, &blocks, false)...)
@@ -756,14 +776,6 @@ func expandEndpoints(ctx context.Context, set types.Set, diags *diag.Diagnostics
 	for _, block := range blocks {
 		for service, value := range block.Attributes() {
 			v, ok := value.(types.String)
-			if ok && v.IsUnknown() {
-				diags.AddAttributeError(
-					path.Root("endpoints"),
-					"Unknown endpoints configuration",
-					fmt.Sprintf("The %s endpoint must be known when the provider is configured.", service),
-				)
-				continue
-			}
 			if !ok || v.ValueString() == "" {
 				continue
 			}

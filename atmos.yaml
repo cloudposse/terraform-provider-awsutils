@@ -58,5 +58,4 @@ commands:
 - name: tfplugindocs
   description: Generate docs
   steps:
-    - "go install github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs"
-    - "tfplugindocs generate"
+    - "go generate ./..."

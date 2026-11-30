@@ -1,7 +1,6 @@
 package conns
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -128,7 +127,7 @@ func (c *AWSClient) ValidateScope(scope Scope) error {
 //
 // For another account the credentials come from assuming that account's role.
 // There is no fallback to the provider's credentials: that would silently operate in the wrong account.
-func (c *AWSClient) effectiveConfig(ctx context.Context, accountID string) (*aws.Config, string, error) {
+func (c *AWSClient) effectiveConfig(accountID string) (*aws.Config, string, error) {
 	if !c.isOtherAccount(accountID) {
 		return c.awsConfig, "", nil
 	}

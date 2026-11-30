@@ -2,16 +2,16 @@ terraform {
   required_providers {
     awsutils = {
       source = "cloudposse/awsutils"
-      # For local development,
-      # install the provider on local computer by running `make install` from the root of the repo,
-      # and uncomment the version below
-      # version = "9999.99.99"
     }
   }
 }
 
-# Configure the AWS Provider
 provider "awsutils" {
+  region = "us-east-1"
+
+  assume_role_in_account {
+    role_name = "terraform"
+  }
 }
 
 data "awsutils_caller_identity" "default" {
@@ -31,4 +31,13 @@ output "caller_user" {
 
 output "eks_role_arn" {
   value = data.awsutils_caller_identity.default.eks_role_arn
+}
+
+# The identity the provider has in another account.
+data "awsutils_caller_identity" "other" {
+  account = "222222222222"
+}
+
+output "other_account_caller_arn" {
+  value = data.awsutils_caller_identity.other.arn
 }

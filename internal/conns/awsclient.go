@@ -53,7 +53,7 @@ func (c *AWSClient) Region() string {
 }
 
 // client returns the cached API client of a service in a scope, creating it on first use.
-func client[T any](ctx context.Context, c *AWSClient, service string, scope Scope, newClient func(cfg aws.Config) T) (T, error) {
+func client[T any](_ context.Context, c *AWSClient, service string, scope Scope, newClient func(cfg aws.Config) T) (T, error) {
 	var zero T
 
 	scope = c.Scope(scope.Region, scope.Account)
@@ -61,7 +61,7 @@ func client[T any](ctx context.Context, c *AWSClient, service string, scope Scop
 		return zero, err
 	}
 
-	cfg, accountKey, err := c.effectiveConfig(ctx, scope.Account)
+	cfg, accountKey, err := c.effectiveConfig(scope.Account)
 	if err != nil {
 		return zero, err
 	}

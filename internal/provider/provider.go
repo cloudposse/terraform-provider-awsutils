@@ -225,171 +225,175 @@ func (p *awsutilsProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 				Description: "Resolve an endpoint with FIPS capability",
 			},
 		},
-		Blocks: map[string]schema.Block{
-			"assume_role": schema.ListNestedBlock{
-				Description: "Configuration of an IAM role to assume before making API calls. " +
-					"Several blocks chain: each role is assumed with the credentials of the one before it.",
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"duration": schema.StringAttribute{
-							Optional:    true,
-							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
-							Validators: []validator.String{
-								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
-								stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("duration_seconds")),
-							},
+		Blocks: providerBlocks(),
+	}
+}
+
+func providerBlocks() map[string]schema.Block {
+	return map[string]schema.Block{
+		"assume_role": schema.ListNestedBlock{
+			Description: "Configuration of an IAM role to assume before making API calls. " +
+				"Several blocks chain: each role is assumed with the credentials of the one before it.",
+			NestedObject: schema.NestedBlockObject{
+				Attributes: map[string]schema.Attribute{
+					"duration": schema.StringAttribute{
+						Optional:    true,
+						Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+						Validators: []validator.String{
+							framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
+							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("duration_seconds")),
 						},
-						"duration_seconds": schema.Int64Attribute{
-							Optional:           true,
-							DeprecationMessage: "Use assume_role.duration instead",
-							Description:        "The duration, in seconds, of the role session.",
-							Validators: []validator.Int64{
-								int64validator.Between(int64(minAssumeRoleDuration.Seconds()), int64(maxAssumeRoleDuration.Seconds())),
-							},
+					},
+					"duration_seconds": schema.Int64Attribute{
+						Optional:           true,
+						DeprecationMessage: "Use assume_role.duration instead",
+						Description:        "The duration, in seconds, of the role session.",
+						Validators: []validator.Int64{
+							int64validator.Between(int64(minAssumeRoleDuration.Seconds()), int64(maxAssumeRoleDuration.Seconds())),
 						},
-						"external_id":  externalIDAttribute(),
-						"policy":       policyAttribute(),
-						"policy_arns":  policyARNsAttribute(),
-						"role_arn":     roleARNAttribute(),
-						"session_name": sessionNameAttribute(),
-						"source_identity": schema.StringAttribute{
-							Optional:    true,
-							Description: "Source identity specified by the principal assuming the role.",
-							Validators:  sessionNameValidators(),
-						},
-						"tags": schema.MapAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-							Description: "Assume role session tags.",
-						},
-						"transitive_tag_keys": schema.SetAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-							Description: "Assume role session tag keys to pass to any subsequent sessions.",
-						},
+					},
+					"external_id":  externalIDAttribute(),
+					"policy":       policyAttribute(),
+					"policy_arns":  policyARNsAttribute(),
+					"role_arn":     roleARNAttribute(),
+					"session_name": sessionNameAttribute(),
+					"source_identity": schema.StringAttribute{
+						Optional:    true,
+						Description: "Source identity specified by the principal assuming the role.",
+						Validators:  sessionNameValidators(),
+					},
+					"tags": schema.MapAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+						Description: "Assume role session tags.",
+					},
+					"transitive_tag_keys": schema.SetAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+						Description: "Assume role session tag keys to pass to any subsequent sessions.",
 					},
 				},
 			},
-			"assume_role_in_account": schema.ListNestedBlock{
-				Description: "Configuration of the IAM role to assume, from the provider's own credentials, for resources that set `account` to another AWS account. " +
-					"A block applies to the accounts in `account_ids`. At most one block may omit `account_ids`: it applies to every other account.",
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"account_ids": schema.SetAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-							Description: "AWS account IDs the block applies to. If omitted, the block applies to every account that no other block names.",
-							Validators: []validator.Set{
-								setvalidator.SizeAtLeast(1),
-								setvalidator.ValueStringsAre(framework.ValidAccountID()),
-							},
+		},
+		"assume_role_in_account": schema.ListNestedBlock{
+			Description: "Configuration of the IAM role to assume, from the provider's own credentials, for resources that set `account` to another AWS account. " +
+				"A block applies to the accounts in `account_ids`. At most one block may omit `account_ids`: it applies to every other account.",
+			NestedObject: schema.NestedBlockObject{
+				Attributes: map[string]schema.Attribute{
+					"account_ids": schema.SetAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+						Description: "AWS account IDs the block applies to. If omitted, the block applies to every account that no other block names.",
+						Validators: []validator.Set{
+							setvalidator.SizeAtLeast(1),
+							setvalidator.ValueStringsAre(framework.ValidAccountID()),
 						},
-						"duration": schema.StringAttribute{
-							Optional:    true,
-							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
-							Validators: []validator.String{
-								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
-							},
+					},
+					"duration": schema.StringAttribute{
+						Optional:    true,
+						Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+						Validators: []validator.String{
+							framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
 						},
-						"external_id": externalIDAttribute(),
-						"policy":      policyAttribute(),
-						"policy_arns": policyARNsAttribute(),
-						"role_name": schema.StringAttribute{
-							Required:    true,
-							Description: "Name of the IAM role to assume in the account, with its path if it has one. The role ARN is built from the account of the resource and this name.",
-							Validators: []validator.String{
-								stringvalidator.LengthBetween(1, 576),
-								stringvalidator.RegexMatches(regexp.MustCompile(`^[\w+=,.@/\-]+$`), "must be an IAM role name, optionally with a path, not an ARN"),
-							},
+					},
+					"external_id": externalIDAttribute(),
+					"policy":      policyAttribute(),
+					"policy_arns": policyARNsAttribute(),
+					"role_name": schema.StringAttribute{
+						Required:    true,
+						Description: "Name of the IAM role to assume in the account, with its path if it has one. The role ARN is built from the account of the resource and this name.",
+						Validators: []validator.String{
+							stringvalidator.LengthBetween(1, 576),
+							stringvalidator.RegexMatches(regexp.MustCompile(`^[\w+=,.@/\-]+$`), "must be an IAM role name, optionally with a path, not an ARN"),
 						},
-						"session_name": sessionNameAttribute(),
-						"source_identity": schema.StringAttribute{
-							Optional:    true,
-							Description: "Source identity specified by the principal assuming the role.",
-							Validators:  sessionNameValidators(),
-						},
-						"tags": schema.MapAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-							Description: "Assume role session tags.",
-						},
-						"transitive_tag_keys": schema.SetAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-							Description: "Assume role session tag keys to pass to any subsequent sessions.",
-						},
+					},
+					"session_name": sessionNameAttribute(),
+					"source_identity": schema.StringAttribute{
+						Optional:    true,
+						Description: "Source identity specified by the principal assuming the role.",
+						Validators:  sessionNameValidators(),
+					},
+					"tags": schema.MapAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+						Description: "Assume role session tags.",
+					},
+					"transitive_tag_keys": schema.SetAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+						Description: "Assume role session tag keys to pass to any subsequent sessions.",
 					},
 				},
 			},
-			"assume_role_with_web_identity": schema.ListNestedBlock{
-				Description: "Configuration of an IAM role to assume with a web identity token before making API calls.",
-				Validators: []validator.List{
-					listvalidator.SizeAtMost(1),
-				},
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"duration": schema.StringAttribute{
-							Optional:    true,
-							Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
-							Validators: []validator.String{
-								framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
-							},
+		},
+		"assume_role_with_web_identity": schema.ListNestedBlock{
+			Description: "Configuration of an IAM role to assume with a web identity token before making API calls.",
+			Validators: []validator.List{
+				listvalidator.SizeAtMost(1),
+			},
+			NestedObject: schema.NestedBlockObject{
+				Attributes: map[string]schema.Attribute{
+					"duration": schema.StringAttribute{
+						Optional:    true,
+						Description: "The duration, between 15 minutes and 12 hours, of the role session. Valid time units are ns, us (or µs), ms, s, h, or m.",
+						Validators: []validator.String{
+							framework.ValidDuration(minAssumeRoleDuration, maxAssumeRoleDuration),
 						},
-						"policy":       policyAttribute(),
-						"policy_arns":  policyARNsAttribute(),
-						"role_arn":     roleARNAttribute(),
-						"session_name": sessionNameAttribute(),
-						"web_identity_token": schema.StringAttribute{
-							Optional:  true,
-							Sensitive: true,
-							Validators: []validator.String{
-								stringvalidator.LengthBetween(4, 20000),
-								stringvalidator.ExactlyOneOf(path.MatchRelative().AtParent().AtName("web_identity_token_file")),
-							},
+					},
+					"policy":       policyAttribute(),
+					"policy_arns":  policyARNsAttribute(),
+					"role_arn":     roleARNAttribute(),
+					"session_name": sessionNameAttribute(),
+					"web_identity_token": schema.StringAttribute{
+						Optional:  true,
+						Sensitive: true,
+						Validators: []validator.String{
+							stringvalidator.LengthBetween(4, 20000),
+							stringvalidator.ExactlyOneOf(path.MatchRelative().AtParent().AtName("web_identity_token_file")),
 						},
-						"web_identity_token_file": schema.StringAttribute{
-							Optional: true,
-						},
+					},
+					"web_identity_token_file": schema.StringAttribute{
+						Optional: true,
 					},
 				},
 			},
-			"default_tags": schema.ListNestedBlock{
-				DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
-				Description:        "Has no effect.",
-				Validators: []validator.List{
-					listvalidator.SizeAtMost(1),
-				},
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"tags": schema.MapAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-						},
+		},
+		"default_tags": schema.ListNestedBlock{
+			DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
+			Description:        "Has no effect.",
+			Validators: []validator.List{
+				listvalidator.SizeAtMost(1),
+			},
+			NestedObject: schema.NestedBlockObject{
+				Attributes: map[string]schema.Attribute{
+					"tags": schema.MapAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
 					},
 				},
 			},
-			"endpoints": schema.SetNestedBlock{
-				Description: "Custom service endpoints.",
-				NestedObject: schema.NestedBlockObject{
-					Attributes: endpointsAttributes(),
-				},
+		},
+		"endpoints": schema.SetNestedBlock{
+			Description: "Custom service endpoints.",
+			NestedObject: schema.NestedBlockObject{
+				Attributes: endpointsAttributes(),
 			},
-			"ignore_tags": schema.ListNestedBlock{
-				DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
-				Description:        "Has no effect.",
-				Validators: []validator.List{
-					listvalidator.SizeAtMost(1),
-				},
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"keys": schema.SetAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-						},
-						"key_prefixes": schema.SetAttribute{
-							ElementType: types.StringType,
-							Optional:    true,
-						},
+		},
+		"ignore_tags": schema.ListNestedBlock{
+			DeprecationMessage: "The provider has no resources with tags. This block has no effect and will be removed.",
+			Description:        "Has no effect.",
+			Validators: []validator.List{
+				listvalidator.SizeAtMost(1),
+			},
+			NestedObject: schema.NestedBlockObject{
+				Attributes: map[string]schema.Attribute{
+					"keys": schema.SetAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
+					},
+					"key_prefixes": schema.SetAttribute{
+						ElementType: types.StringType,
+						Optional:    true,
 					},
 				},
 			},

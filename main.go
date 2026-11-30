@@ -11,6 +11,8 @@ import (
 	"github.com/cloudposse/terraform-provider-awsutils/version"
 )
 
+//go:generate go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs generate --provider-name awsutils
+
 func main() {
 	debug := flag.Bool("debug", false, "Start provider in debug mode.")
 	flag.Parse()

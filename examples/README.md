@@ -8,6 +8,8 @@ This is useful for creating examples that can run and/or are testable even if so
 
 - **provider/provider.tf** example file for the provider index page
 - **data-sources/<full data source name>/data-source.tf** example file for the named data source page
+- **resources/<full resource name>/resource.tf** example file for the named resource page
+- **resources/<full resource name>/import.sh** example file for the import section of the named resource page
 
 ## Authentication
 

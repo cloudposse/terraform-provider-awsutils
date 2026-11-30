@@ -74,7 +74,45 @@ provider "awsutils" {
   region = "us-east-2"
 }
 ```
-See the [Docs](./docs) for additional information.
+
+Every resource can be managed in any Region and, with a role to assume, in any AWS account, with a single provider
+configuration:
+
+```hcl
+provider "awsutils" {
+  region = "us-east-2"
+
+  assume_role_in_account {
+    role_name = "terraform"
+  }
+}
+
+resource "awsutils_default_vpc_deletion" "default" {
+  for_each = toset(["us-east-2", "eu-west-1"])
+
+  region  = each.value
+  account = "222222222222"
+}
+```
+
+See the [Docs](./docs) for additional information, and
+[Managing several Regions and accounts with one provider configuration](./docs/guides/per-resource-region-and-account.md)
+for the `region` and `account` arguments.
+
+### Upgrading from 0.x
+
+The provider is built on the Terraform Plugin Framework and the AWS SDK for Go v2. Existing configurations and
+state keep working, with these exceptions:
+
+- Terraform 1.0 or later is required.
+- The `aws_arn` data source is `awsutils_arn`.
+- The `endpoints` block accepts only the services the provider uses: `ec2`, `guardduty`, `iam`, `macie2`,
+  `securityhub` and `sts`.
+- `forbidden_account_ids` is enforced. Earlier versions accepted it and never rejected an account.
+- `default_tags`, `ignore_tags`, `s3_use_path_style`, `s3_force_path_style` and `skip_get_ec2_platforms` never had
+  an effect on the resources of this provider. They are deprecated.
+- `awsutils_guardduty_organization_settings` is deprecated in favor of `aws_guardduty_organization_configuration`
+  of the AWS provider.
 
 > [!IMPORTANT]
 > In Cloud Posse's examples, we avoid pinning modules to specific versions to prevent discrepancies between the documentation
@@ -117,11 +155,13 @@ If you wish to work on the provider, you'll first need [Go](http://www.golang.or
 
 To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
 
-To generate or update documentation, run `go generate`.
+To generate or update documentation, run `go generate ./...`.
 
-In order to run the full suite of Acceptance tests, run `atmos testacc`.
+To run the tests, run `go test ./...`. They need the `terraform` CLI on the `PATH`.
 
-_Note:_ Acceptance tests create real resources, and often cost money to run.
+The tests run the provider against a fake of the AWS APIs, so they need no AWS account and create no real resources.
+With `TF_ACC=1` they also download the last release of the provider that was built on Terraform Plugin SDK v2, and
+check that state written by it plans without changes:
 
 ```sh
 $ atmos testacc

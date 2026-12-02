@@ -42,6 +42,11 @@ func isolate(t *testing.T) {
 		"AWS_ENDPOINT_URL_EC2", "AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL_STS",
 		"TF_AWS_EC2_ENDPOINT", "TF_AWS_IAM_ENDPOINT", "TF_AWS_STS_ENDPOINT",
 		"AWS_EC2_ENDPOINT", "AWS_IAM_ENDPOINT", "AWS_STS_ENDPOINT",
+		"AWS_ENDPOINT_URL_GUARDDUTY", "AWS_ENDPOINT_URL_MACIE2", "AWS_ENDPOINT_URL_SECURITYHUB",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT",
+		"AWS_STS_REGIONAL_ENDPOINTS", "AWS_CA_BUNDLE", "AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE",
+		"AWS_EC2_METADATA_SERVICE_ENDPOINT", "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 	} {
 		t.Setenv(name, "")
@@ -681,11 +686,64 @@ data "awsutils_caller_identity" "test" {
 `,
 			want: `Unknown assume_role_in_account configuration`,
 		},
+		"assume_role_in_account tags": {
+			extra: `
+  assume_role_in_account {
+    role_name = "terraform"
+    tags      = { team = terraform_data.unknown.output }
+  }
+`,
+			want: `Unknown assume_role_in_account configuration`,
+		},
+		"assume_role_in_account dynamic": {
+			extra: `
+  dynamic "assume_role_in_account" {
+    for_each = terraform_data.unknown.output == "value" ? [1] : []
+    content {
+      role_name = "terraform"
+    }
+  }
+`,
+			want: `Unknown assume_role_in_account configuration`,
+		},
+		"assume_role_with_web_identity role_arn": {
+			extra: `
+  assume_role_with_web_identity {
+    role_arn           = terraform_data.unknown.output
+    web_identity_token = "token"
+  }
+`,
+			want: `Unknown assume_role_with_web_identity configuration`,
+		},
+		"allowed_account_ids": {
+			extra: `
+  allowed_account_ids = [terraform_data.unknown.output]
+`,
+			want: `Unknown allowed_account_ids configuration`,
+		},
 		"forbidden_account_ids": {
 			extra: assumeAnyAccount + `
   forbidden_account_ids = [terraform_data.unknown.output]
 `,
 			want: `Unknown forbidden_account_ids configuration`,
+		},
+		"profile": {
+			extra: `
+  profile = terraform_data.unknown.output
+`,
+			want: `Unknown profile configuration`,
+		},
+		"sts_region": {
+			extra: `
+  sts_region = terraform_data.unknown.output
+`,
+			want: `Unknown sts_region configuration`,
+		},
+		"use_fips_endpoint": {
+			extra: `
+  use_fips_endpoint = terraform_data.unknown.output == "value"
+`,
+			want: `Unknown use_fips_endpoint configuration`,
 		},
 	}
 
@@ -759,7 +817,7 @@ func TestProvider_legacyEndpointEnvironment(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				// max_retries = 0 keeps the default number of retries.
+				// max_retries = 0 is accepted. TestExpandConfig_maxRetries checks what it means.
 				Config: fmt.Sprintf(`
 provider "awsutils" {
   region                  = %q

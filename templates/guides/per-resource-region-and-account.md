@@ -85,10 +85,10 @@ For the resource in account `222222222222` the provider assumes `arn:aws:iam::22
 - `account` needs the account ID of the provider's own credentials, so it cannot be combined with
   `skip_requesting_account_id`. Do not turn that option on later either: the state records the account of every
   resource, and the provider can then no longer tell that it is its own.
-- Everything in `assume_role`, `assume_role_in_account`, `assume_role_with_web_identity`, `endpoints`,
-  `allowed_account_ids` and `forbidden_account_ids` must be known when the provider is configured. It cannot depend
-  on a value that is only known after apply. Otherwise a plan would run with other credentials, in another account
-  or against another endpoint than the apply.
+- Every argument of the provider configuration must be known when the provider is configured. It cannot depend on
+  a value that is only known after apply. Otherwise a plan would run with other credentials, in another account or
+  Region, or against another endpoint than the apply. The arguments without effect, such as `default_tags`, are
+  exempt.
 
 ## State
 

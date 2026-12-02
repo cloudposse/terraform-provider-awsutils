@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -572,21 +573,21 @@ func (p *awsutilsProvider) Configure(ctx context.Context, request provider.Confi
 	response.ResourceData = client
 }
 
-// mustBeKnown are the arguments that decide which credentials, account and endpoint an operation uses.
-var mustBeKnown = []string{
-	"allowed_account_ids",
-	"assume_role",
-	"assume_role_in_account",
-	"assume_role_with_web_identity",
-	"endpoints",
-	"forbidden_account_ids",
+// mayBeUnknown are the arguments that have no effect, so it does not matter that their value is not known yet.
+var mayBeUnknown = map[string]bool{
+	"default_tags":           true,
+	"ignore_tags":            true,
+	"s3_force_path_style":    true,
+	"s3_use_path_style":      true,
+	"skip_get_ec2_platforms": true,
 }
 
-// requireKnown rejects a configuration in which one of mustBeKnown, or anything inside it, is not known yet.
+// requireKnown rejects a configuration in which an argument, or anything inside it, is not known yet.
 //
 // During planning Terraform configures the provider with the values it has. Reading an unknown value as an
-// omitted one would plan with other credentials, in another account or against another endpoint than the apply:
-// an unknown role is no role, unknown account_ids are every account, an unknown endpoint is the default one.
+// omitted one would plan with other credentials, in another account or Region, or against another endpoint
+// than the apply: an unknown role is no role, unknown account_ids are every account, an unknown region is the
+// Region of the environment. The planned region and account of a resource are what the apply then acts on.
 func requireKnown(raw tftypes.Value, diags *diag.Diagnostics) {
 	var attributes map[string]tftypes.Value
 	if err := raw.As(&attributes); err != nil {
@@ -594,14 +595,21 @@ func requireKnown(raw tftypes.Value, diags *diag.Diagnostics) {
 		return
 	}
 
-	for _, name := range mustBeKnown {
-		if v, ok := attributes[name]; ok && !v.IsFullyKnown() {
-			diags.AddAttributeError(
-				path.Root(name),
-				fmt.Sprintf("Unknown %s configuration", name),
-				fmt.Sprintf("Everything in %s must be known when the provider is configured. It cannot depend on a value that is only known after apply.", name),
-			)
+	names := make([]string, 0, len(attributes))
+	for name := range attributes {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		if mayBeUnknown[name] || attributes[name].IsFullyKnown() {
+			continue
 		}
+		diags.AddAttributeError(
+			path.Root(name),
+			fmt.Sprintf("Unknown %s configuration", name),
+			fmt.Sprintf("Everything in %s must be known when the provider is configured. It cannot depend on a value that is only known after apply.", name),
+		)
 	}
 }
 

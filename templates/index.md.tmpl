@@ -11,6 +11,9 @@ description: |-
 The AWS utils provider contains resources and data sources to perform tasks that are difficult to perform in the
 official AWS Terraform.
 
+Every resource can be managed in any Region and, with a role to assume, in any AWS account, with a single provider
+configuration. See [Managing several Regions and accounts with one provider configuration](guides/per-resource-region-and-account).
+
 ## Example Usage
 
 {{tffile "examples/provider/provider.tf"}}

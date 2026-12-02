@@ -1,3 +1,4 @@
+// Package iam implements the AWS IAM resources.
 package iam
 
 import (
@@ -5,337 +6,436 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/service/iam"
-	"github.com/cloudposse/terraform-provider-awsutils/internal/conns"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/cloudposse/terraform-provider-awsutils/internal/framework"
 )
 
-func ResourceExpiringAccessKey() *schema.Resource {
-	return &schema.Resource{
-		Description: `Provides an IAM access key that expires after max_age seconds. This is a set of credentials that allow API requests to be made as an IAM user.`,
-		Create:      resourceAccessKeyCreate,
-		Read:        resourceAccessKeyRead,
-		Update:      resourceAccessKeyUpdate,
-		Delete:      resourceAccessKeyDelete,
+const defaultMaxAge = math.MaxInt32
 
-		CustomizeDiff: resourceAccessKeyDiff,
+var (
+	_ resource.ResourceWithConfigure   = (*expiringAccessKeyResource)(nil)
+	_ resource.ResourceWithImportState = (*expiringAccessKeyResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*expiringAccessKeyResource)(nil)
+)
 
-		Importer: &schema.ResourceImporter{
-			// ListAccessKeys requires UserName field in certain scenarios:
-			//   ValidationError: Must specify userName when calling with non-User credentials
-			// To prevent import from requiring this extra information, use GetAccessKeyLastUsed.
-			State: func(d *schema.ResourceData, meta interface{}) ([]*schema.ResourceData, error) {
-				conn := meta.(*conns.AWSClient).IAMConn
+// NewExpiringAccessKeyResource returns the awsutils_expiring_iam_access_key resource.
+func NewExpiringAccessKeyResource() resource.Resource {
+	return &expiringAccessKeyResource{}
+}
 
-				input := &iam.GetAccessKeyLastUsedInput{
-					AccessKeyId: aws.String(d.Id()),
-				}
+type expiringAccessKeyResource struct {
+	framework.ResourceWithConfigure
+}
 
-				output, err := conn.GetAccessKeyLastUsed(input)
-				if err != nil {
-					return nil, fmt.Errorf("error fetching IAM Access Key (%s) username via GetAccessKeyLastUsed: %w", d.Id(), err)
-				}
+type expiringAccessKeyModel struct {
+	framework.ScopeModel
 
-				if output == nil || output.UserName == nil {
-					return nil, fmt.Errorf("error fetching IAM Access Key (%s) username via GetAccessKeyLastUsed: empty response", d.Id())
-				}
+	CreateDate                 types.String `tfsdk:"create_date"`
+	EncryptedSecret            types.String `tfsdk:"encrypted_secret"`
+	EncryptedSESSMTPPasswordV4 types.String `tfsdk:"encrypted_ses_smtp_password_v4"`
+	ExpirationDate             types.String `tfsdk:"expiration_date"`
+	ID                         types.String `tfsdk:"id"`
+	KeyFingerprint             types.String `tfsdk:"key_fingerprint"`
+	MaxAge                     types.Int64  `tfsdk:"max_age"`
+	PGPKey                     types.String `tfsdk:"pgp_key"`
+	Secret                     types.String `tfsdk:"secret"`
+	SESSMTPPasswordV4          types.String `tfsdk:"ses_smtp_password_v4"`
+	Status                     types.String `tfsdk:"status"`
+	User                       types.String `tfsdk:"user"`
+}
 
-				d.Set("user", output.UserName)
+func (r *expiringAccessKeyResource) Metadata(_ context.Context, _ resource.MetadataRequest, response *resource.MetadataResponse) {
+	response.TypeName = "awsutils_expiring_iam_access_key"
+}
 
-				return []*schema.ResourceData{d}, nil
+func (r *expiringAccessKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
+	computed := func(description string, sensitive bool) schema.StringAttribute {
+		return schema.StringAttribute{
+			Description: description,
+			Computed:    true,
+			Sensitive:   sensitive,
+			PlanModifiers: []planmodifier.String{
+				stringplanmodifier.UseStateForUnknown(),
 			},
-		},
+		}
+	}
 
-		Schema: map[string]*schema.Schema{
-			"create_date": {
-				Type:     schema.TypeString,
-				Computed: true,
+	response.Schema = schema.Schema{
+		Description: "Provides an IAM access key that expires after max_age seconds. This is a set of credentials that allow API requests to be made as an IAM user.",
+		Attributes: framework.WithScope(map[string]schema.Attribute{
+			"create_date":                    computed("Date and time in RFC3339 format that the access key was created.", false),
+			"encrypted_secret":               computed("Encrypted secret, base64 encoded, if `pgp_key` was specified.", false),
+			"encrypted_ses_smtp_password_v4": computed("Encrypted SES SMTP password, base64 encoded, if `pgp_key` was specified.", false),
+			"expiration_date":                computed("Date and time in RFC3339 format that the access key expires. The access key is replaced by the first apply after this date.", false),
+			"id":                             framework.IDAttribute("Access key ID."),
+			"key_fingerprint":                computed("Fingerprint of the PGP key used to encrypt the secret.", false),
+			"max_age": schema.Int64Attribute{
+				Description: "Number of seconds after which the access key expires.",
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(defaultMaxAge),
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
+				},
 			},
-			"expiration_date": {
-				Type:     schema.TypeString,
-				Computed: true,
-				ForceNew: true,
+			"pgp_key": schema.StringAttribute{
+				Description: "Either a base-64 encoded PGP public key, or a keybase username in the form `keybase:some_person_that_exists`, for use in the `encrypted_secret` output attribute.",
+				Optional:    true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
-			"encrypted_secret": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"secret":               computed("Secret access key. It is in the state in plain text unless `pgp_key` is specified.", true),
+			"ses_smtp_password_v4": computed("Secret access key converted into an SES SMTP password by applying AWS's documented Sigv4 conversion algorithm.", true),
+			"status": schema.StringAttribute{
+				Description: "Access key status to apply. Valid values are `Active` and `Inactive`.",
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString(string(iamtypes.StatusTypeActive)),
+				Validators: []validator.String{
+					stringvalidator.OneOf(string(iamtypes.StatusTypeActive), string(iamtypes.StatusTypeInactive)),
+				},
 			},
-			"encrypted_ses_smtp_password_v4": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"user": schema.StringAttribute{
+				Description: "IAM user to associate with this access key.",
+				Required:    true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
-			"key_fingerprint": {
-				Type:     schema.TypeString,
-				Computed: true,
-			},
-			"max_age": {
-				Type:     schema.TypeInt,
-				ForceNew: true,
-				Optional: true,
-				Default:  math.MaxInt32,
-			},
-			"pgp_key": {
-				Type:     schema.TypeString,
-				ForceNew: true,
-				Optional: true,
-			},
-			"secret": {
-				Type:      schema.TypeString,
-				Computed:  true,
-				Sensitive: true,
-			},
-			"ses_smtp_password_v4": {
-				Type:      schema.TypeString,
-				Computed:  true,
-				Sensitive: true,
-			},
-			"status": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      iam.StatusTypeActive,
-				ValidateFunc: validation.StringInSlice(iam.StatusType_Values(), false),
-			},
-			"user": {
-				Type:     schema.TypeString,
-				Required: true,
-				ForceNew: true,
-			},
-		},
+		}),
 	}
 }
 
-func resourceAccessKeyDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
-	if d.Id() == "" {
-		return nil
+// ModifyPlan plans the Region and account, and replaces an access key that is past its expiration date.
+func (r *expiringAccessKeyResource) ModifyPlan(ctx context.Context, request resource.ModifyPlanRequest, response *resource.ModifyPlanResponse) {
+	r.ResourceWithConfigure.ModifyPlan(ctx, request, response)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	if v, ok := d.GetOk("expiration_date"); ok {
-		now := time.Now().UTC()
-		rotationTimestamp, err := time.Parse(time.RFC3339, v.(string))
+	if request.State.Raw.IsNull() || request.Plan.Raw.IsNull() {
+		return
+	}
+
+	var expirationDate types.String
+	response.Diagnostics.Append(request.State.GetAttribute(ctx, path.Root("expiration_date"), &expirationDate)...)
+	if response.Diagnostics.HasError() || expirationDate.ValueString() == "" {
+		return
+	}
+
+	expiration, err := time.Parse(time.RFC3339, expirationDate.ValueString())
+	if err != nil {
+		response.Diagnostics.AddAttributeError(path.Root("expiration_date"), "Parsing expiration_date", err.Error())
+		return
+	}
+
+	if time.Now().After(expiration) {
+		response.Diagnostics.Append(response.Plan.SetAttribute(ctx, path.Root("expiration_date"), types.StringUnknown())...)
+		response.RequiresReplace = append(response.RequiresReplace, path.Root("expiration_date"))
+	}
+}
+
+func (r *expiringAccessKeyResource) Create(ctx context.Context, request resource.CreateRequest, response *resource.CreateResponse) {
+	var data expiringAccessKeyModel
+	response.Diagnostics.Append(request.Plan.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
+	}
+
+	// Resolve and try the PGP key first: once the access key exists, a failure leaves a key to clean up.
+	var encryptionKey string
+	if v := data.PGPKey.ValueString(); v != "" {
+		var err error
+		if encryptionKey, err = RetrieveGPGKey(v); err == nil && encryptionKey == "" {
+			err = fmt.Errorf("no public key found for %s", v)
+		}
+		if err == nil {
+			_, _, err = EncryptValue(encryptionKey, "test", "test value")
+		}
 		if err != nil {
-			return fmt.Errorf("error parsing expiration_date (%s): %s", v.(string), err)
-		}
-
-		if now.After(rotationTimestamp) {
-			d.SetNewComputed("expiration_date")
+			response.Diagnostics.AddAttributeError(path.Root("pgp_key"), "Invalid PGP key", err.Error())
+			return
 		}
 	}
+
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	user := data.User.ValueString()
+
+	output, err := conn.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(user)})
+	if err != nil {
+		response.Diagnostics.AddError("Creating IAM access key", fmt.Sprintf("creating IAM access key for user (%s): %s", user, err))
+		return
+	}
+	if output.AccessKey == nil || output.AccessKey.AccessKeyId == nil {
+		response.Diagnostics.AddError("Creating IAM access key", fmt.Sprintf("creating IAM access key for user (%s): empty response", user))
+		return
+	}
+
+	key := output.AccessKey
+
+	data.ID = types.StringPointerValue(key.AccessKeyId)
+	data.CreateDate, data.ExpirationDate = flattenDates(key.CreateDate, data.MaxAge.ValueInt64())
+	data.EncryptedSecret = types.StringNull()
+	data.EncryptedSESSMTPPasswordV4 = types.StringNull()
+	data.KeyFingerprint = types.StringNull()
+	data.Secret = types.StringNull()
+	data.SESSMTPPasswordV4 = types.StringNull()
+
+	// From here on the access key exists: a failure keeps it in the state, tainted, so that Terraform deletes it.
+	err = r.finishCreate(ctx, conn, key, encryptionKey, &data)
+
+	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
+	if err != nil {
+		response.Diagnostics.AddError("Creating IAM access key", fmt.Sprintf("IAM access key (%s): %s", data.ID.ValueString(), err))
+	}
+}
+
+func (r *expiringAccessKeyResource) finishCreate(ctx context.Context, conn *iam.Client, key *iamtypes.AccessKey, encryptionKey string, data *expiringAccessKeyModel) error {
+	if key.SecretAccessKey == nil {
+		return errors.New("the response has no secret access key")
+	}
+
+	secret := aws.ToString(key.SecretAccessKey)
+
+	password, err := sesSMTPPasswordV4(secret, data.Region.ValueString())
+	if err != nil {
+		return fmt.Errorf("getting SES SigV4 SMTP password from secret access key: %w", err)
+	}
+
+	if encryptionKey != "" {
+		fingerprint, encrypted, err := EncryptValue(encryptionKey, secret, "IAM Access Key Secret")
+		if err != nil {
+			return err
+		}
+		data.KeyFingerprint = types.StringValue(fingerprint)
+		data.EncryptedSecret = types.StringValue(encrypted)
+
+		_, encrypted, err = EncryptValue(encryptionKey, password, "SES SMTP password")
+		if err != nil {
+			return err
+		}
+		data.EncryptedSESSMTPPasswordV4 = types.StringValue(encrypted)
+	} else {
+		data.Secret = types.StringValue(secret)
+		data.SESSMTPPasswordV4 = types.StringValue(password)
+	}
+
+	if data.Status.ValueString() == string(iamtypes.StatusTypeInactive) {
+		if err := updateStatus(ctx, conn, data); err != nil {
+			return fmt.Errorf("deactivating: %w", err)
+		}
+	}
+
 	return nil
 }
 
-func resourceAccessKeyCreate(d *schema.ResourceData, meta interface{}) error {
-	conn := meta.(*conns.AWSClient).IAMConn
-
-	request := &iam.CreateAccessKeyInput{
-		UserName: aws.String(d.Get("user").(string)),
+func (r *expiringAccessKeyResource) Read(ctx context.Context, request resource.ReadRequest, response *resource.ReadResponse) {
+	var data expiringAccessKeyModel
+	response.Diagnostics.Append(request.State.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	createResp, err := conn.CreateAccessKey(request)
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	key, err := findAccessKey(ctx, conn, data.User.ValueString(), data.ID.ValueString())
 	if err != nil {
-		return fmt.Errorf(
-			"Error creating access key for user %s: %s",
-			*request.UserName,
-			err,
-		)
+		response.Diagnostics.AddError("Reading IAM access key", fmt.Sprintf("reading IAM access key (%s): %s", data.ID.ValueString(), err))
+		return
+	}
+	if key == nil {
+		tflog.Warn(ctx, "IAM access key not found, removing from state", map[string]any{"id": data.ID.ValueString()})
+		response.State.RemoveResource(ctx)
+		return
 	}
 
-	d.SetId(aws.StringValue(createResp.AccessKey.AccessKeyId))
-
-	if createResp.AccessKey == nil || createResp.AccessKey.SecretAccessKey == nil {
-		return fmt.Errorf("CreateAccessKey response did not contain a Secret Access Key as expected")
+	// An imported access key has no max_age yet.
+	if data.MaxAge.IsNull() {
+		data.MaxAge = types.Int64Value(defaultMaxAge)
 	}
 
-	sesSMTPPasswordV4, err := SessmTPPasswordFromSecretKeySigV4(createResp.AccessKey.SecretAccessKey, meta.(*conns.AWSClient).Region)
-	if err != nil {
-		return fmt.Errorf("error getting SES SigV4 SMTP Password from Secret Access Key: %s", err)
+	data.CreateDate, data.ExpirationDate = flattenDates(key.CreateDate, data.MaxAge.ValueInt64())
+	data.Status = types.StringValue(string(key.Status))
+	data.User = types.StringPointerValue(key.UserName)
+
+	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
+}
+
+func (r *expiringAccessKeyResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
+	var plan, state expiringAccessKeyModel
+	response.Diagnostics.Append(request.Plan.Get(ctx, &plan)...)
+	response.Diagnostics.Append(request.State.Get(ctx, &state)...)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	if v, ok := d.GetOk("pgp_key"); ok {
-		pgpKey := v.(string)
-		encryptionKey, err := RetrieveGPGKey(pgpKey)
-		if err != nil {
-			return err
-		}
-		fingerprint, encrypted, err := EncryptValue(encryptionKey, *createResp.AccessKey.SecretAccessKey, "IAM Access Key Secret")
-		if err != nil {
-			return err
-		}
+	// A change of Region or account replaces the access key, so the state has where it is.
+	conn, ok := framework.Client(ctx, r.Meta(), &state.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
 
-		d.Set("key_fingerprint", fingerprint)
-		d.Set("encrypted_secret", encrypted)
-
-		_, encrypted, err = EncryptValue(encryptionKey, sesSMTPPasswordV4, "SES SMTP password")
-		if err != nil {
-			return err
-		}
-
-		d.Set("encrypted_ses_smtp_password_v4", encrypted)
-	} else {
-		if err := d.Set("secret", createResp.AccessKey.SecretAccessKey); err != nil {
-			return err
-		}
-
-		if err := d.Set("ses_smtp_password_v4", sesSMTPPasswordV4); err != nil {
-			return err
+	// Only the status changes in place. Everything else keeps its value from the state.
+	if !plan.Status.Equal(state.Status) {
+		state.Status = plan.Status
+		if err := updateStatus(ctx, conn, &state); err != nil {
+			response.Diagnostics.AddError("Updating IAM access key", fmt.Sprintf("updating IAM access key (%s): %s", state.ID.ValueString(), err))
+			return
 		}
 	}
 
-	if v, ok := d.GetOk("status"); ok && v.(string) == iam.StatusTypeInactive {
-		input := &iam.UpdateAccessKeyInput{
-			AccessKeyId: aws.String(d.Id()),
-			Status:      aws.String(iam.StatusTypeInactive),
-			UserName:    aws.String(d.Get("user").(string)),
-		}
+	response.Diagnostics.Append(response.State.Set(ctx, &state)...)
+}
 
-		_, err := conn.UpdateAccessKey(input)
-		if err != nil {
-			return fmt.Errorf("error deactivating IAM Access Key (%s): %w", d.Id(), err)
-		}
-
-		createResp.AccessKey.Status = aws.String(iam.StatusTypeInactive)
+func (r *expiringAccessKeyResource) Delete(ctx context.Context, request resource.DeleteRequest, response *resource.DeleteResponse) {
+	var data expiringAccessKeyModel
+	response.Diagnostics.Append(request.State.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	return resourceAccessKeyReadResult(d, &iam.AccessKeyMetadata{
-		AccessKeyId: createResp.AccessKey.AccessKeyId,
-		CreateDate:  createResp.AccessKey.CreateDate,
-		Status:      createResp.AccessKey.Status,
-		UserName:    createResp.AccessKey.UserName,
+	conn, ok := framework.Client(ctx, r.Meta(), &data.ScopeModel, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	_, err := conn.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{
+		AccessKeyId: data.ID.ValueStringPointer(),
+		UserName:    data.User.ValueStringPointer(),
 	})
+	if err != nil && !isNoSuchEntity(err) {
+		response.Diagnostics.AddError("Deleting IAM access key", fmt.Sprintf("deleting IAM access key (%s): %s", data.ID.ValueString(), err))
+	}
 }
 
-func resourceAccessKeyRead(d *schema.ResourceData, meta interface{}) error {
-	conn := meta.(*conns.AWSClient).IAMConn
-
-	request := &iam.ListAccessKeysInput{
-		UserName: aws.String(d.Get("user").(string)),
+// ImportState imports an access key by its ID, optionally followed by "@<account ID>" and "@<region>".
+//
+// ListAccessKeys requires the user name when called with credentials that are not the user's own,
+// so the user is looked up with GetAccessKeyLastUsed.
+func (r *expiringAccessKeyResource) ImportState(ctx context.Context, request resource.ImportStateRequest, response *resource.ImportStateResponse) {
+	id, scope := framework.ImportScope(ctx, request, response)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	getResp, err := conn.ListAccessKeys(request)
+	conn, ok := framework.Client(ctx, r.Meta(), &scope, &response.Diagnostics, r.Meta().IAMClient)
+	if !ok {
+		return
+	}
+
+	output, err := conn.GetAccessKeyLastUsed(ctx, &iam.GetAccessKeyLastUsedInput{
+		AccessKeyId: aws.String(id),
+	})
 	if err != nil {
-		if iamerr, ok := err.(awserr.Error); ok && iamerr.Code() == "NoSuchEntity" { // XXX TEST ME
-			// the user does not exist, so the key can't exist.
-			d.SetId("")
-			return nil
-		}
-		return fmt.Errorf("Error reading IAM access key: %s", err)
+		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): %s", id, err))
+		return
+	}
+	if output.UserName == nil {
+		response.Diagnostics.AddError("Importing IAM access key", fmt.Sprintf("reading the user of IAM access key (%s): empty response", id))
+		return
 	}
 
-	for _, key := range getResp.AccessKeyMetadata {
-		if key.AccessKeyId != nil && *key.AccessKeyId == d.Id() {
-			return resourceAccessKeyReadResult(d, key)
-		}
-	}
-
-	// Guess the key isn't around anymore.
-	d.SetId("")
-	return nil
+	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("id"), id)...)
+	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("user"), aws.ToString(output.UserName))...)
 }
 
-func resourceAccessKeyReadResult(d *schema.ResourceData, key *iam.AccessKeyMetadata) error {
-	d.SetId(aws.StringValue(key.AccessKeyId))
+// findAccessKey returns an access key of a user, or nil if the user or the access key does not exist.
+func findAccessKey(ctx context.Context, conn *iam.Client, user, id string) (*iamtypes.AccessKeyMetadata, error) {
+	pages := iam.NewListAccessKeysPaginator(conn, &iam.ListAccessKeysInput{UserName: aws.String(user)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if isNoSuchEntity(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 
-	if key.CreateDate != nil {
-		createDate := key.CreateDate
-		expirationDate := createDate.Add(time.Duration(d.Get("max_age").(int)) * time.Second)
-
-		d.Set("create_date", aws.TimeValue(createDate).Format(time.RFC3339))
-		d.Set("expiration_date", expirationDate.Format(time.RFC3339))
-	} else {
-		d.Set("create_date", nil)
-		d.Set("expiration_date", nil)
-	}
-
-	d.Set("status", key.Status)
-	d.Set("user", key.UserName)
-
-	return nil
-}
-
-func resourceAccessKeyUpdate(d *schema.ResourceData, meta interface{}) error {
-	conn := meta.(*conns.AWSClient).IAMConn
-
-	if d.HasChange("status") {
-		if err := resourceAccessKeyStatusUpdate(conn, d); err != nil {
-			return err
+		for i := range page.AccessKeyMetadata {
+			if aws.ToString(page.AccessKeyMetadata[i].AccessKeyId) == id {
+				return &page.AccessKeyMetadata[i], nil
+			}
 		}
 	}
 
-	return resourceAccessKeyRead(d, meta)
+	return nil, nil
 }
 
-func resourceAccessKeyDelete(d *schema.ResourceData, meta interface{}) error {
-	conn := meta.(*conns.AWSClient).IAMConn
+func updateStatus(ctx context.Context, conn *iam.Client, data *expiringAccessKeyModel) error {
+	_, err := conn.UpdateAccessKey(ctx, &iam.UpdateAccessKeyInput{
+		AccessKeyId: data.ID.ValueStringPointer(),
+		Status:      iamtypes.StatusType(data.Status.ValueString()),
+		UserName:    data.User.ValueStringPointer(),
+	})
 
-	request := &iam.DeleteAccessKeyInput{
-		AccessKeyId: aws.String(d.Id()),
-		UserName:    aws.String(d.Get("user").(string)),
-	}
-
-	if _, err := conn.DeleteAccessKey(request); err != nil {
-		return fmt.Errorf("Error deleting access key %s: %s", d.Id(), err)
-	}
-	return nil
+	return err
 }
 
-func resourceAccessKeyStatusUpdate(conn *iam.IAM, d *schema.ResourceData) error {
-	request := &iam.UpdateAccessKeyInput{
-		AccessKeyId: aws.String(d.Id()),
-		Status:      aws.String(d.Get("status").(string)),
-		UserName:    aws.String(d.Get("user").(string)),
-	}
-
-	if _, err := conn.UpdateAccessKey(request); err != nil {
-		return fmt.Errorf("Error updating access key %s: %s", d.Id(), err)
-	}
-	return nil
+func isNoSuchEntity(err error) bool {
+	var notFound *iamtypes.NoSuchEntityException
+	return errors.As(err, &notFound)
 }
 
-func hmacSignature(key []byte, value []byte) ([]byte, error) {
+// flattenDates returns the creation and the expiration date of an access key.
+func flattenDates(createDate *time.Time, maxAge int64) (types.String, types.String) {
+	if createDate == nil {
+		return types.StringNull(), types.StringNull()
+	}
+
+	expirationDate := createDate.Add(time.Duration(maxAge) * time.Second)
+
+	return types.StringValue(createDate.Format(time.RFC3339)), types.StringValue(expirationDate.Format(time.RFC3339))
+}
+
+func hmacSignature(key, value []byte) ([]byte, error) {
 	h := hmac.New(sha256.New, key)
 	if _, err := h.Write(value); err != nil {
-		return []byte(""), err
+		return nil, err
 	}
+
 	return h.Sum(nil), nil
 }
 
-func SessmTPPasswordFromSecretKeySigV4(key *string, region string) (string, error) {
-	if key == nil {
-		return "", nil
-	}
+// sesSMTPPasswordV4 converts a secret access key into an Amazon SES SMTP password for a Region.
+// See https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html.
+func sesSMTPPasswordV4(secret, region string) (string, error) {
 	const version = byte(0x04)
-	date := []byte("11111111")
-	service := []byte("ses")
-	terminal := []byte("aws4_request")
-	message := []byte("SendRawEmail")
 
-	rawSig, err := hmacSignature([]byte("AWS4"+*key), date)
-	if err != nil {
-		return "", err
-	}
-
-	if rawSig, err = hmacSignature(rawSig, []byte(region)); err != nil {
-		return "", err
-	}
-	if rawSig, err = hmacSignature(rawSig, service); err != nil {
-		return "", err
-	}
-	if rawSig, err = hmacSignature(rawSig, terminal); err != nil {
-		return "", err
-	}
-	if rawSig, err = hmacSignature(rawSig, message); err != nil {
-		return "", err
+	signature := []byte("AWS4" + secret)
+	for _, value := range []string{"11111111", region, "ses", "aws4_request", "SendRawEmail"} {
+		var err error
+		if signature, err = hmacSignature(signature, []byte(value)); err != nil {
+			return "", err
+		}
 	}
 
-	versionedSig := make([]byte, 0, len(rawSig)+1)
-	versionedSig = append(versionedSig, version)
-	versionedSig = append(versionedSig, rawSig...)
-	return base64.StdEncoding.EncodeToString(versionedSig), nil
+	return base64.StdEncoding.EncodeToString(append([]byte{version}, signature...)), nil
 }

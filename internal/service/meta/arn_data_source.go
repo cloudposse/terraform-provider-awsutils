@@ -1,60 +1,100 @@
+// Package meta implements the data sources that do not call an AWS API.
 package meta
 
 import (
-	"fmt"
+	"context"
 
-	"github.com/aws/aws-sdk-go/aws/arn"
-	"github.com/cloudposse/terraform-provider-awsutils/internal/verify"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/cloudposse/terraform-provider-awsutils/internal/framework"
 )
 
-func DataSourceARN() *schema.Resource {
-	return &schema.Resource{
-		Read: dataSourceARNRead,
+var _ datasource.DataSource = (*arnDataSource)(nil)
 
-		Schema: map[string]*schema.Schema{
-			"arn": {
-				Type:         schema.TypeString,
-				Required:     true,
-				ValidateFunc: verify.ValidARN,
+// NewARNDataSource returns the awsutils_arn data source.
+func NewARNDataSource() datasource.DataSource {
+	return &arnDataSource{}
+}
+
+type arnDataSource struct{}
+
+type arnModel struct {
+	Account   types.String `tfsdk:"account"`
+	ARN       types.String `tfsdk:"arn"`
+	ID        types.String `tfsdk:"id"`
+	Partition types.String `tfsdk:"partition"`
+	Region    types.String `tfsdk:"region"`
+	Resource  types.String `tfsdk:"resource"`
+	Service   types.String `tfsdk:"service"`
+}
+
+func (d *arnDataSource) Metadata(_ context.Context, _ datasource.MetadataRequest, response *datasource.MetadataResponse) {
+	response.TypeName = "awsutils_arn"
+}
+
+func (d *arnDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, response *datasource.SchemaResponse) {
+	response.Schema = schema.Schema{
+		Description: "Parses an Amazon Resource Name (ARN) into its constituent parts.",
+		Attributes: map[string]schema.Attribute{
+			"account": schema.StringAttribute{
+				Description: "The ID of the AWS account that owns the resource, without the hyphens.",
+				Computed:    true,
 			},
-			"partition": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"arn": schema.StringAttribute{
+				Description: "The ARN to parse.",
+				Required:    true,
+				Validators: []validator.String{
+					framework.ValidARN(),
+				},
 			},
-			"service": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"id": schema.StringAttribute{
+				Description: "The ARN.",
+				Optional:    true,
+				Computed:    true,
 			},
-			"region": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"partition": schema.StringAttribute{
+				Description: "The partition that the resource is in.",
+				Computed:    true,
 			},
-			"account": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"region": schema.StringAttribute{
+				Description: "The Region the resource resides in. The ARNs of some resources do not have a Region, so this component might be empty.",
+				Computed:    true,
 			},
-			"resource": {
-				Type:     schema.TypeString,
-				Computed: true,
+			"resource": schema.StringAttribute{
+				Description: "The content of this part of the ARN varies by service. It often includes an indicator of the type of resource, followed by a slash or a colon, followed by the resource name itself.",
+				Computed:    true,
+			},
+			"service": schema.StringAttribute{
+				Description: "The service namespace that identifies the AWS product.",
+				Computed:    true,
 			},
 		},
 	}
 }
 
-func dataSourceARNRead(d *schema.ResourceData, meta interface{}) error {
-	v := d.Get("arn").(string)
-	arn, err := arn.Parse(v)
-	if err != nil {
-		return fmt.Errorf("Error parsing '%s': %w", v, err)
+func (d *arnDataSource) Read(ctx context.Context, request datasource.ReadRequest, response *datasource.ReadResponse) {
+	var data arnModel
+	response.Diagnostics.Append(request.Config.Get(ctx, &data)...)
+	if response.Diagnostics.HasError() {
+		return
 	}
 
-	d.SetId(arn.String())
-	d.Set("partition", arn.Partition)
-	d.Set("service", arn.Service)
-	d.Set("region", arn.Region)
-	d.Set("account", arn.AccountID)
-	d.Set("resource", arn.Resource)
+	v, err := arn.Parse(data.ARN.ValueString())
+	if err != nil {
+		response.Diagnostics.AddError("Parsing ARN", err.Error())
+		return
+	}
 
-	return nil
+	data.Account = types.StringValue(v.AccountID)
+	data.ID = types.StringValue(v.String())
+	data.Partition = types.StringValue(v.Partition)
+	data.Region = types.StringValue(v.Region)
+	data.Resource = types.StringValue(v.Resource)
+	data.Service = types.StringValue(v.Service)
+
+	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
 }

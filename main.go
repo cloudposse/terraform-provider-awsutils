@@ -5,34 +5,22 @@ import (
 	"flag"
 	"log"
 
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+
 	"github.com/cloudposse/terraform-provider-awsutils/internal/provider"
-	"github.com/hashicorp/terraform-plugin-go/tfprotov5/tf5server"
+	"github.com/cloudposse/terraform-provider-awsutils/version"
 )
 
+//go:generate go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs generate --provider-name awsutils
+
 func main() {
-	debugFlag := flag.Bool("debug", false, "Start provider in debug mode.")
+	debug := flag.Bool("debug", false, "Start provider in debug mode.")
 	flag.Parse()
 
-	serverFactory, err := provider.ProtoV5ProviderServerFactory(context.Background())
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	var serveOpts []tf5server.ServeOpt
-
-	if *debugFlag {
-		serveOpts = append(serveOpts, tf5server.WithManagedDebug())
-	}
-
-	logFlags := log.Flags()
-	logFlags = logFlags &^ (log.Ldate | log.Ltime)
-	log.SetFlags(logFlags)
-
-	err = tf5server.Serve(
-		"registry.terraform.io/cloudposse/awsutils",
-		serverFactory,
-		serveOpts...,
-	)
+	err := providerserver.Serve(context.Background(), provider.New(version.ProviderVersion), providerserver.ServeOpts{
+		Address: "registry.terraform.io/cloudposse/awsutils",
+		Debug:   *debug,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}

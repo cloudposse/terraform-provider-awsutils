@@ -14,7 +14,10 @@ provider "awsutils" {
   region = "us-east-1"
 }
 
-# Delete the default VPC in the provider's region
+# Manage each region with exactly one `awsutils_default_vpc_deletion` resource. Resources that target the same
+# region delete the same default VPC concurrently, and all but one of them fail.
+
+# Delete the default VPC in the provider's region (us-east-1)
 resource "awsutils_default_vpc_deletion" "default" {
 }
 
@@ -25,23 +28,26 @@ resource "awsutils_default_vpc_deletion" "eu_west_1" {
 
 # Delete default VPCs in multiple regions using for_each
 variable "regions" {
-  description = "List of AWS regions to delete default VPCs from"
-  type        = list(string)
+  description = "List of AWS regions to delete default VPCs from. Must not include the regions managed above."
+  type        = set(string)
   default = [
-    "us-east-1",
     "us-east-2",
     "us-west-1",
     "us-west-2",
-    "eu-west-1",
     "eu-west-2",
     "eu-central-1",
     "ap-southeast-1",
     "ap-southeast-2",
     "ap-northeast-1",
   ]
+
+  validation {
+    condition     = length(setintersection(var.regions, ["us-east-1", "eu-west-1"])) == 0
+    error_message = "The regions us-east-1 and eu-west-1 are already managed by other resources in this example."
+  }
 }
 
 resource "awsutils_default_vpc_deletion" "all_regions" {
-  for_each = toset(var.regions)
+  for_each = var.regions
   region   = each.value
 }

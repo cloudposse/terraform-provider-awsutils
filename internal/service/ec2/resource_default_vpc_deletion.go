@@ -1,16 +1,21 @@
 package ec2
 
 import (
+	"context"
 	"fmt"
 	"log"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/cloudposse/terraform-provider-awsutils/internal/conns"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 const noDefaultVPC string = "no-default-vpc-found"
+
+// attrRegion is the name of the resource's region attribute.
+const attrRegion = "region"
 
 func ResourceDefaultVpcDeletion() *schema.Resource {
 	return &schema.Resource{
@@ -28,14 +33,17 @@ deletion and nothing will be restored when ` + "`terraform destroy`" + ` is run.
 		Create:        resourceDefaultVpcDeletionCreate,
 		Read:          resourceDefaultVpcDeletionRead,
 		Delete:        resourceDefaultVpcDeletionDelete,
+		CustomizeDiff: resourceDefaultVpcDeletionCustomizeDiff,
 		SchemaVersion: 1,
 		Schema: map[string]*schema.Schema{
-			"region": {
-				Description: "The region to delete the default VPC from. If not specified, uses the provider's region.",
-				Type:        schema.TypeString,
-				Optional:    true,
-				Computed:    true,
-				ForceNew:    true,
+			attrRegion: {
+				Description: "The region to delete the default VPC from. Defaults to the provider's region. " +
+					"When not set, the resource follows the provider's region: changing the provider's region " +
+					"replaces the resource, which deletes the default VPC in the new region.",
+				Type:     schema.TypeString,
+				Optional: true,
+				Computed: true,
+				ForceNew: true,
 			},
 			"id": {
 				Description: "The ID of the VPC that was deleted.",
@@ -46,35 +54,74 @@ deletion and nothing will be restored when ` + "`terraform destroy`" + ` is run.
 	}
 }
 
-// getEC2ConnForRegion returns an EC2 connection for the specified region,
-// or the default connection if no region is specified.
-func getEC2ConnForRegion(d *schema.ResourceData, meta any) (*ec2.EC2, string, error) {
-	client := meta.(*conns.AWSClient)
+// resolveRegion returns region, or the provider's region when region is empty.
+func resolveRegion(client *conns.AWSClient, region string) string {
+	if region == "" {
+		return client.Region
+	}
+	return region
+}
 
-	// Check if region is explicitly set on the resource
-	if v, ok := d.GetOk("region"); ok && v.(string) != "" {
-		region := v.(string)
-		log.Printf("[DEBUG] Creating EC2 client for account %s in region %s", client.AccountID, region)
-		// Create a new EC2 client for the specified region
-		sess, err := conns.NewSessionForRegion(client.Session.Config, region, client.TerraformVersion)
-		if err != nil {
-			return nil, "", fmt.Errorf("error creating session for region %s: %w", region, err)
-		}
-		return ec2.New(sess), region, nil
+// ec2ConnForRegion returns an EC2 client for region.
+//
+// For the provider's own region it returns the provider's EC2 client unchanged. For any other region it
+// returns a client derived from the provider's EC2 client, so it keeps the same credentials, HTTP client,
+// logging, retry limits, EC2 endpoint override (if configured) and request handlers, including the
+// provider's EC2 and network-error retry handlers. Only the region differs.
+func ec2ConnForRegion(client *conns.AWSClient, region string) *ec2.EC2 {
+	if region == "" || region == client.Region {
+		return client.EC2Conn
 	}
 
-	// Use the provider's default region
-	return client.EC2Conn, client.Region, nil
+	log.Printf("[DEBUG] Creating EC2 client for account %s in region %s", client.AccountID, region)
+
+	cfg := client.EC2Conn.Config.Copy(&aws.Config{Region: aws.String(region)})
+	conn := ec2.New(client.Session, cfg)
+	conn.Handlers = client.EC2Conn.Handlers.Copy()
+
+	return conn
+}
+
+// resourceDefaultVpcDeletionCustomizeDiff makes a resource without `region` in its configuration follow the
+// provider's region. Its planned region is set to the provider's region, so changing the provider's region
+// replaces the resource (region is ForceNew) and deletes the default VPC in the new region. This keeps the
+// behavior the resource had before `region` was added.
+func resourceDefaultVpcDeletionCustomizeDiff(_ context.Context, d *schema.ResourceDiff, meta any) error {
+	if regionConfigured(d.GetRawConfig()) {
+		return nil
+	}
+
+	providerRegion := meta.(*conns.AWSClient).Region
+	if d.Get(attrRegion).(string) == providerRegion {
+		return nil
+	}
+
+	return d.SetNew(attrRegion, providerRegion)
+}
+
+// regionConfigured reports whether the configuration sets `region` to a non-empty value. An unknown value
+// counts as configured: it is resolved at apply time, and Create falls back to the provider's region if it
+// is empty. A missing raw configuration also counts as configured, so the planned region is left alone.
+func regionConfigured(rawConfig cty.Value) bool {
+	if rawConfig.IsNull() || !rawConfig.IsKnown() || !rawConfig.Type().IsObjectType() ||
+		!rawConfig.Type().HasAttribute(attrRegion) {
+		return true
+	}
+
+	v := rawConfig.GetAttr(attrRegion)
+	if !v.IsKnown() {
+		return true
+	}
+
+	return !v.IsNull() && v.AsString() != ""
 }
 
 func resourceDefaultVpcDeletionCreate(d *schema.ResourceData, meta any) error {
-	conn, region, err := getEC2ConnForRegion(d, meta)
-	if err != nil {
-		return err
-	}
+	client := meta.(*conns.AWSClient)
+	region := resolveRegion(client, d.Get(attrRegion).(string))
+	conn := ec2ConnForRegion(client, region)
 
-	// Store the region in state
-	if err := d.Set("region", region); err != nil {
+	if err := d.Set(attrRegion, region); err != nil {
 		return fmt.Errorf("error setting region: %w", err)
 	}
 
@@ -89,7 +136,7 @@ func resourceDefaultVpcDeletionCreate(d *schema.ResourceData, meta any) error {
 	}
 
 	vpcid := aws.StringValue(vpc.VpcId)
-	log.Printf("[INFO] Deleting default VPC %s in account %s region %s", vpcid, meta.(*conns.AWSClient).AccountID, region)
+	log.Printf("[INFO] Deleting default VPC %s in account %s region %s", vpcid, client.AccountID, region)
 
 	if err = deleteInternetGateway(conn, vpcid); err != nil {
 		return err
@@ -109,12 +156,16 @@ func resourceDefaultVpcDeletionCreate(d *schema.ResourceData, meta any) error {
 }
 
 func resourceDefaultVpcDeletionRead(d *schema.ResourceData, meta any) error {
-	conn, _, err := getEC2ConnForRegion(d, meta)
-	if err != nil {
-		return err
+	client := meta.(*conns.AWSClient)
+
+	// Resources created before `region` existed have none in state, and they always used the provider's
+	// region. Record it, so the plan does not replace them.
+	region := resolveRegion(client, d.Get(attrRegion).(string))
+	if err := d.Set(attrRegion, region); err != nil {
+		return fmt.Errorf("error setting region: %w", err)
 	}
 
-	vpc, err := FindDefaultVpc(conn)
+	vpc, err := FindDefaultVpc(ec2ConnForRegion(client, region))
 	if err != nil {
 		return err
 	}

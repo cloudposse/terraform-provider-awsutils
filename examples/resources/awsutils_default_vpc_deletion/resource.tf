@@ -28,7 +28,7 @@ resource "awsutils_default_vpc_deletion" "eu_west_1" {
 
 # Delete default VPCs in multiple regions using for_each
 variable "regions" {
-  description = "List of AWS regions to delete default VPCs from. Must not include the regions managed above."
+  description = "List of AWS regions to delete default VPCs from. Must not include an empty region or the regions managed above."
   type        = set(string)
   default = [
     "us-east-2",
@@ -41,9 +41,10 @@ variable "regions" {
     "ap-northeast-1",
   ]
 
+  # An empty region means the provider's region (us-east-1), which `default` already manages.
   validation {
-    condition     = length(setintersection(var.regions, ["us-east-1", "eu-west-1"])) == 0
-    error_message = "The regions us-east-1 and eu-west-1 are already managed by other resources in this example."
+    condition     = length(setintersection(var.regions, ["", "us-east-1", "eu-west-1"])) == 0
+    error_message = "The regions must not be empty or include us-east-1 or eu-west-1, which other resources in this example already manage."
   }
 }
 
